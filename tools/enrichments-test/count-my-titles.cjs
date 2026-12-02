@@ -276,7 +276,7 @@ async function main() {
   let pass = process.env.SV_PASS || '';
   console.log('\nStreamVault - Count my titles');
   console.log('Your login is used only to read your provider\'s lists. It is never saved to any file.\n');
-  if (!server) server = await ask(rl, 'Server address', 'http://aadiflix.online:8080');
+  if (!server) server = await ask(rl, 'Server address');
   if (!user) user = await ask(rl, 'Username');
   if (!pass) pass = await ask(rl, 'Password');
   rl.close();

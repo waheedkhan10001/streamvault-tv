@@ -652,8 +652,8 @@ async function runPhaseETests() {
     assert.equal(gradleKts.includes('compose = true'), false, 'compose = true must be removed');
     assert.equal(gradleKts.includes('composeOptions'), false, 'composeOptions block must be removed');
     assert.equal(gradleKts.includes('androidx.compose'), false, 'androidx.compose dependencies must be removed');
-    assert.equal(gradleKts.includes('coil-compose'), false, 'coil-compose must be replaced with standard coil');
-    assert.ok(gradleKts.includes('io.coil-kt:coil:2.6.0'), 'Standard coil must be included');
+    assert.equal(gradleKts.includes('coil-compose'), false, 'coil-compose must be removed');
+    assert.equal(gradleKts.includes('io.coil-kt:coil'), false, 'Dead Coil dependency must be removed');
 
     console.log('  ✓ PASS: Compose files deleted and dependencies cleanly purged from app/build.gradle.kts.\n');
   }
