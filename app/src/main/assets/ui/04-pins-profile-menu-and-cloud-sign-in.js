@@ -784,7 +784,7 @@ const ProfileSyncManager = {
 
       this.setLastSyncTimestamp(Date.now());
       if (cwChanged || wlChanged) {
-        if (currentTab === 'HOME') loadHome();
+        if (currentTab === 'HOME') { const vp = document.getElementById('mainViewport'); if (vp) loadHome(vp); }
       }
       renderSyncStatus();
     } catch (err) {

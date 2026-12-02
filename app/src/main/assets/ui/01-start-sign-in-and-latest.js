@@ -1,4 +1,5 @@
 // Smart Universal Network Routing for Cloud and Native Standalone TV
+function jsArg(v) { return escapeHtml(JSON.stringify(String(v == null ? '' : v))); }
 const CLOUD_SYNC_BASE = 'https://streamvault-sync.streamvault-app.workers.dev';
 
 window.__svApiSeq = 0;
@@ -552,8 +553,8 @@ function showProfilePicker(profiles, onSelect) {
     card.onclick = () => {
       const pid = card.getAttribute('data-profile-id');
       const chosen = profiles.find(p => p.id === pid) || profiles[0];
-      overlay.style.display = 'none';
-      if (onSelect) onSelect(chosen);
+      if (onSelect) onSelect(chosen, overlay);
+      else overlay.style.display = 'none';
     };
   });
 
@@ -563,16 +564,32 @@ function showProfilePicker(profiles, onSelect) {
   }, 60);
 }
 
-async function activateProfileAndEnterApp(profile) {
-  currentActiveProfile = { ...profile };
-  window.currentActiveProfile = currentActiveProfile;
+async function activateProfileAndEnterApp(profile, pickerOverlay = null, pin = '') {
   try {
-    await fetch('/api/profiles/switch', {
+    const res = await fetch('/api/profiles/switch', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ id: profile.id })
+      body: JSON.stringify({ id: profile.id, pin })
     });
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok || data.ok === false || data.success === false) {
+      if ((data.requirePin || data.requireSetPin) && !pin) {
+        openParentalPinModal({
+          action: 'verify',
+          title: 'Leave Kids Mode',
+          subtitle: 'Enter Master PIN to switch to another profile',
+          onComplete: (verifiedPin) => activateProfileAndEnterApp(profile, pickerOverlay, verifiedPin)
+        });
+      } else {
+        showToast(data.error || 'Could not switch profile');
+      }
+      return;
+    }
   } catch (_) {}
+  const ov = pickerOverlay || document.getElementById('profilePickerOverlay');
+  if (ov) ov.style.display = 'none';
+  currentActiveProfile = { ...profile };
+  window.currentActiveProfile = currentActiveProfile;
   sessionStorage.setItem('sv_session_profile_active', 'true');
   localStorage.setItem('sv_last_profile_id', profile.id);
   if (profile.theme) applyProfileTheme(profile.theme);
@@ -635,8 +652,8 @@ async function checkAuthAndRoute() {
   const isProfileActiveThisSession = sessionStorage.getItem('sv_session_profile_active') === 'true';
   if (profilesList.length > 1 && !isProfileActiveThisSession) {
     setupKeyboardNavigation();   // the picker must answer the remote too (it used to appear before this was registered)
-    showProfilePicker(profilesList, async (selectedProfile) => {
-      await activateProfileAndEnterApp(selectedProfile);
+    showProfilePicker(profilesList, async (selectedProfile, overlay) => {
+      await activateProfileAndEnterApp(selectedProfile, overlay);
     });
     return true;
   }
@@ -695,7 +712,7 @@ function latestLiveCards(items) {
             </div>
           </div>
         </div>
-        <button tabindex="0" class="btn btn-primary tv-focusable" style="padding:7px 14px;font-size:12px;" onclick="startLivePlayback('${ch.streamId}', '${escapeHtml(ch.name)}')">Watch</button>
+        <button tabindex="0" class="btn btn-primary tv-focusable" style="padding:7px 14px;font-size:12px;" onclick="startLivePlayback(${jsArg(ch.streamId)}, ${jsArg(ch.name)})">Watch</button>
       </div>`).join('')}</div>`;
 }
 
@@ -713,7 +730,7 @@ function renderLatest(vp, focusFirst = false) {
   if ((latestPanel === 'ADULT' || latestPanel === 'EXTRAS') && !groups[latestPanel]) latestPanel = 'MOVIES';
   const mk = (id, label, n) => {
     const on = latestPanel === id;
-    return `<button tabindex="0" id="latestPanel${id}" class="filter-pill-btn tv-focusable ${on ? 'active' : ''}" style="flex-shrink:0;${on ? 'background:rgba(var(--theme-accent-rgb),0.35);border-color:var(--theme-accent);color:#fff;' : ''}" onclick="selectLatestPanel('${id}')">${label} (${n})</button>`;
+    return `<button tabindex="0" id="latestPanel${id}" class="filter-pill-btn tv-focusable ${on ? 'active' : ''}" style="flex-shrink:0;${on ? 'background:rgba(var(--theme-accent-rgb),0.35);border-color:var(--theme-accent);color:#fff;' : ''}" onclick="selectLatestPanel(${jsArg(id)})">${label} (${n})</button>`;
   };
   const empty = '<div style="padding:40px;color:var(--muted);text-align:center;">Nothing new yet. New titles appear here for 14 days.</div>';
   const cards = (arr) => `<div class="results-grid" id="filterResultsGrid">${arr.map((m) => renderPosterCard(m)).join('')}</div>`;
@@ -802,7 +819,7 @@ async function lockVault(target, quiet = false) {
 
 function vaultPanelBarHtml(tab) {
   const cur = vaultPanelState[tab];
-  const mk = (id, label) => `<button tabindex="0" id="vaultPanel${id}" class="filter-pill-btn tv-focusable ${cur === id ? 'active' : ''}" style="flex-shrink:0;${cur === id ? 'background:rgba(var(--theme-accent-rgb),0.35);border-color:var(--theme-accent);color:#fff;' : ''}" onclick="selectVaultPanel('${id}')">${label}</button>`;
+  const mk = (id, label) => `<button tabindex="0" id="vaultPanel${id}" class="filter-pill-btn tv-focusable ${cur === id ? 'active' : ''}" style="flex-shrink:0;${cur === id ? 'background:rgba(var(--theme-accent-rgb),0.35);border-color:var(--theme-accent);color:#fff;' : ''}" onclick="selectVaultPanel(${jsArg(id)})">${label}</button>`;
   return `<div id="vaultPanelBar" class="filter-pill-row" style="margin:0 0 10px 0;gap:8px;">${mk('MOVIES', 'Movies')}${mk('SERIES', 'Series')}${mk('LIVE', 'Live TV')}</div>`;
 }
 
@@ -902,7 +919,7 @@ function renderSidebar(lockedToPlaylist = false) {
       <div tabindex="${isLocked ? '-1' : '0'}" class="nav-btn tv-focusable ${currentTab === item.id ? 'active' : ''}"
            data-tab="${item.id}"
            ${disabledAttr}
-           onclick="navigateToTab('${item.id}')"
+           onclick="navigateToTab(${jsArg(item.id)})"
            onfocus="playNavSound()"
            title="${item.label}">
         <div class="nav-icon">${item.svg}</div>

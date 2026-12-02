@@ -20,7 +20,6 @@ function setupMouseHoverFocus() {
 }
 
 window.handleTvKeyLongPress = function(k, code) {
-  console.log('[TV-LONG-PRESS]', k, code, 'active:', (document.activeElement?.className || document.activeElement?.id));
   const cur = document.activeElement;
   if (!cur) return;
   if (cur.classList.contains('is-history') || cur.closest('.is-history')) {
@@ -34,7 +33,6 @@ window.handleTvKeyLongPress = function(k, code) {
 };
 
 window.handleTvKeyEvent = function(k, code) {
-  console.log('[TV-NAV]', k, code, 'active:', (document.activeElement?.className || document.activeElement?.id || document.activeElement?.tagName));
   const curTag = document.activeElement ? document.activeElement.tagName : '';
   const isInputActive = curTag === 'INPUT' || curTag === 'TEXTAREA';
 
@@ -123,6 +121,7 @@ window.handleTvKeyEvent = function(k, code) {
 
 let lastRemoteKeyTime = 0;
 let keyboardNavInstalled = false;
+let suppressFocusInScroll = false;
 function setupKeyboardNavigation() {
   // Called after sign-in, profile switch, etc. Registering twice made every key press act twice.
   if (keyboardNavInstalled) return;
@@ -184,8 +183,9 @@ function setupKeyboardNavigation() {
   });
 
   window.addEventListener('focusin', (e) => {
+    if (suppressFocusInScroll) return;
     if (e.target && typeof e.target.scrollIntoView === 'function' && !e.target.closest?.('.sidebar')) {
-tvScrollIntoView(e.target, { block: 'nearest', inline: 'nearest' });
+      tvScrollIntoView(e.target, { block: 'nearest', inline: 'nearest' });
     }
   });
 }
@@ -237,23 +237,26 @@ function navigateSpatial(key) {
     container = document.getElementById('voiceSearchModal');
   }
 
+  const rectMap = new Map();
   const focusables = Array.from(container.querySelectorAll('.tv-focusable, input, button'))
     .filter(el => {
       if (el.disabled || el.style.display === 'none' || el.getAttribute('tabindex') === '-1') return false;
-      if (el.offsetParent === null && el.getClientRects().length === 0) return false;
       const rect = el.getBoundingClientRect();
-      return rect.width > 0 && rect.height > 0;
+      if (rect.width <= 0 || rect.height <= 0) return false;
+      rectMap.set(el, rect);
+      return true;
     });
 
   if (focusables.length === 0) return;
 
-  if (!current || !focusables.includes(current)) {
+  if (!current || !rectMap.has(current)) {
     focusables[0].focus();
     playNavSound();
     return;
   }
 
-  const cRect = current.getBoundingClientRect();
+  const R = (el) => rectMap.get(el) || el.getBoundingClientRect();
+  const cRect = R(current);
   const cCenter = { x: cRect.left + cRect.width / 2, y: cRect.top + cRect.height / 2 };
   const vertical = key === 'ArrowUp' || key === 'ArrowDown';
 
@@ -261,7 +264,6 @@ function navigateSpatial(key) {
   //  1. only boxes that lie wholly in that direction count (edge to edge, not centre to centre),
   //  2. among those the nearest wins, boxes that line up with the current one count as a bit closer.
   // This is what makes "Right" go to the right-hand box instead of walking down the left-hand column.
-  const R = (el) => el.getBoundingClientRect();
   let bestCandidate = null;
   let bestSide = Infinity;
   let sideCandidate = null;
@@ -315,14 +317,19 @@ function navigateSpatial(key) {
   }
 
   if (bestCandidate) {
-    bestCandidate.focus();
+    suppressFocusInScroll = true;
+    try {
+      bestCandidate.focus();
+    } finally {
+      suppressFocusInScroll = false;
+    }
     playNavSound();
 
     const strip = bestCandidate.closest('.poster-strip');
     if (strip) {
       scrollStripToCard(strip, bestCandidate);
     } else {
-tvScrollIntoView(bestCandidate, { block: 'nearest', inline: 'nearest' });
+      tvScrollIntoView(bestCandidate, { block: 'nearest', inline: 'nearest' });
     }
   }
 }

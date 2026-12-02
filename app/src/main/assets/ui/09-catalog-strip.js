@@ -141,18 +141,21 @@ function ratingText(m, withVotes) {
 }
 
 
-// ---- Problem-report helpers: the screen reports freezes, errors and tab opening times to the report screen ----
+// ---- Problem-report helpers: the screen reports errors and tab opening times to the report screen ----
 (function () {
   const q = [];
-  function note(t) { if (q.length < 60) q.push(t); }
+  let flushTimer = null;
+  function flushDiagQueue() {
+    flushTimer = null;
+    if (!q.length) return;
+    const events = q.splice(0, q.length);
+    fetch('/api/diag/js', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ events }) }).catch(() => {});
+  }
+  function note(t) {
+    if (q.length < 60) q.push(t);
+    if (!flushTimer) flushTimer = setTimeout(flushDiagQueue, 8000);
+  }
   window.svDiagNote = note;
-  // freeze detector: a 100 ms timer that fires much later means the screen was stuck
-  let last = performance.now();
-  setInterval(() => {
-    const now = performance.now(), gap = now - last - 100;
-    last = now;
-    if (gap > 200) note('screen froze ' + Math.round(gap) + ' ms (tab ' + currentTab + ')');
-  }, 100);
   window.addEventListener('error', (e) => note('script error: ' + String(e.message).slice(0, 120) + ' @' + String(e.filename || '').split('/').pop() + ':' + e.lineno));
   window.addEventListener('unhandledrejection', (e) => note('unhandled: ' + String((e.reason && e.reason.message) || e.reason).slice(0, 120)));
   // how long each tab takes from open to drawn
@@ -165,9 +168,4 @@ function ratingText(m, withVotes) {
       return r;
     };
   } catch (_) {}
-  setInterval(() => {
-    if (!q.length) return;
-    const events = q.splice(0, q.length);
-    fetch('/api/diag/js', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ events }) }).catch(() => {});
-  }, 8000);
 })();

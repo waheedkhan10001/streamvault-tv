@@ -57,7 +57,7 @@ async function fetchLiveChannels(rebuildTabs = true) {
 
     if (tabContainer && (rebuildTabs || tabContainer.children.length === 0)) {
       tabContainer.innerHTML = tabs.map((t) => `
-        <button tabindex="0" data-tab-id="${t.id}" class="live-tab-btn tv-focusable ${currentLiveTab === t.id ? 'active' : ''}" onclick="selectLiveTab('${t.id}')">
+        <button tabindex="0" data-tab-id="${t.id}" class="live-tab-btn tv-focusable ${currentLiveTab === t.id ? 'active' : ''}" onclick="selectLiveTab(${jsArg(t.id)})">
           ${t.label}
         </button>
       `).join('');
@@ -87,7 +87,7 @@ async function fetchLiveChannels(rebuildTabs = true) {
             </div>
           </div>
           <div style="display:flex;align-items:center;gap:8px;">
-            <button tabindex="0" class="btn btn-primary tv-focusable" style="padding:7px 14px;font-size:12px;" onclick="startLivePlayback('${ch.streamId}', '${escapeHtml(ch.name)}')">
+            <button tabindex="0" class="btn btn-primary tv-focusable" style="padding:7px 14px;font-size:12px;" onclick="startLivePlayback(${jsArg(ch.streamId)}, ${jsArg(ch.name)})">
               Watch
             </button>
           </div>
@@ -240,7 +240,7 @@ async function loadProfile(vp) {
         <div style="display:grid;grid-template-columns:repeat(5, 1fr);gap:10px;">
           ${profiles.map(p => `
             <div tabindex="0" class="profile-card-item tv-focusable ${p.id === activeProf.id ? 'is-active-profile' : ''}"
-                 onclick="switchUserProfile('${p.id}')" onfocus="playNavSound()"
+                 onclick="switchUserProfile(${jsArg(p.id)})" onfocus="playNavSound()"
                  style="background:var(--panel);border:${p.id === activeProf.id ? '2px solid var(--theme-accent)' : '1.5px solid var(--card-border)'};border-radius:10px;padding:6px 10px;display:flex;align-items:center;gap:10px;cursor:pointer;box-sizing:border-box;min-height:42px;box-shadow:${p.id === activeProf.id ? '0 0 14px var(--theme-glow)' : 'none'};">
               <div class="profile-avatar-initials" style="width:28px;height:28px;border-radius:50%;background:${escapeHtml(p.avatarColor || 'var(--theme-accent)')};display:flex;align-items:center;justify-content:center;color:#fff;font-size:11px;font-weight:900;flex-shrink:0;">
                 ${escapeHtml((p.name || 'U').slice(0, 2).toUpperCase())}
@@ -423,7 +423,7 @@ async function loadSettings(vp, skipFetch = false) {
         <span>Settings</span>
         <span style="font-size:11px;color:var(--theme-border);font-weight:700;display:flex;align-items:center;gap:6px;">
           <span style="width:7px;height:7px;border-radius:50%;background:#10B981;display:inline-block;"></span>
-          StreamVault TV v2.7.0
+          StreamVault TV${(() => { const v = (window.AndroidApp && typeof window.AndroidApp.getAppVersion === 'function' ? window.AndroidApp.getAppVersion() : '') || (appStatus && appStatus.appVersion) || ''; return v ? ' v' + escapeHtml(v) : ''; })()}
         </span>
       </div>
 
@@ -474,8 +474,8 @@ async function loadSettings(vp, skipFetch = false) {
                         <div data-pl-reason="${escapeHtml(pl.playlist_id)}" style="display:${live.error ? 'block' : 'none'};font-size:9.5px;color:#FCA5A5;margin-top:2px;">${escapeHtml(live.error)}</div>
                       </div>
                       <div style="display:flex;gap:5px;align-items:center;">
-                        <button tabindex="0" class="btn tv-focusable" style="padding:2px 7px;font-size:9.5px;" onclick="openEditPlaylistModal('${pl.playlist_id}')">Edit</button>
-                        <button tabindex="0" class="btn tv-focusable" style="padding:2px 7px;font-size:9.5px;color:#F87171;" onclick="deletePlaylist('${pl.playlist_id}')">✕</button>
+                        <button tabindex="0" class="btn tv-focusable" style="padding:2px 7px;font-size:9.5px;" onclick="openEditPlaylistModal(${jsArg(pl.playlist_id)})">Edit</button>
+                        <button tabindex="0" class="btn tv-focusable" style="padding:2px 7px;font-size:9.5px;color:#F87171;" onclick="deletePlaylist(${jsArg(pl.playlist_id)})">✕</button>
                       </div>
                     </div>
                   `;
@@ -634,11 +634,11 @@ function playlistBadge(live) {
 }
 
 // Gives this TV the login of a playlist (the TV downloads the titles itself)
-async function sendPlaylistToTv(pl) {
+async function sendPlaylistToTv(pl, replaceExisting = false) {
   const res = await fetch('/api/save-credentials', {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ playlistName: pl.name || 'Primary IPTV', serverUrl: pl.serverUrl || pl.server_url, username: pl.username, password: pl.password || '' })
+    body: JSON.stringify({ playlistName: pl.name || 'Primary IPTV', serverUrl: pl.serverUrl || pl.server_url, username: pl.username, password: pl.password || '', replaceExisting: Boolean(replaceExisting) })
   });
   return res.ok;
 }
@@ -783,14 +783,29 @@ async function handleSavePlaylistSubmit(e) {
   }
 
   try {
-    if (!editId && cachedPlaylists.length) {
-      // one playlist at a time: the old one goes first (cloud record + this TV's copy)
-      for (const old of cachedPlaylists.slice()) {
-        await fetch(`/api/playlists/${encodeURIComponent(old.playlist_id)}`, { method: 'DELETE' }).catch(() => {});
+    const existing = editId ? cachedPlaylists.find(p => p.playlist_id === editId) : null;
+    const oldPlaylists = (!editId && cachedPlaylists.length) ? cachedPlaylists.slice() : [];
+    const checkPass = password || (existing && existing.password) || '';
+
+    // Check the new IPTV login BEFORE removing the existing playlist or catalog
+    if (checkPass) {
+      const vRes = await fetch('/api/verify-credentials', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ serverUrl, username, password: checkPass })
+      });
+      if (vRes && vRes.ok) {
+        const vd = await vRes.json().catch(() => null);
+        if (vd && vd.ok === false) {
+          if (statusMsg) {
+            statusMsg.style.color = '#EF4444';
+            statusMsg.innerText = vd.error || 'Could not verify IPTV login';
+          }
+          return;
+        }
       }
-      await fetch('/api/clear-playlist', { method: 'POST' }).catch(() => {});
-      cachedPlaylists = [];
     }
+
     const method = editId ? 'PUT' : 'POST';
     const url = editId ? `/api/playlists/${encodeURIComponent(editId)}` : '/api/playlists';
     const payload = { name, serverUrl, username };
@@ -804,11 +819,16 @@ async function handleSavePlaylistSubmit(e) {
     const d = await res.json();
     if (d.success || d.ok) {
       // The cloud keeps the record; this TV needs the login too so it can download the titles
-      const existing = editId ? cachedPlaylists.find(p => p.playlist_id === editId) : null;
-      const toTv = { name, serverUrl, username, password: password || (existing && existing.password) || '' };
-      const wasOnThisTv = !!existing && playlistLiveStatus(existing).status !== 'waiting' && playlistLiveStatus(existing).status !== 'disabled';
+      const toTv = { name, serverUrl, username, password: checkPass };
+      const savedId = (d.playlist && (d.playlist.playlistId || d.playlist.playlist_id)) || d.playlistId || d.playlist_id || '';
       let started = false;
-      if (toTv.password && (!existing || existing.isEnabled)) { try { started = await sendPlaylistToTv(toTv); } catch (_) {} }
+      if (toTv.password && (!existing || existing.isEnabled)) { try { started = await sendPlaylistToTv(toTv, oldPlaylists.length > 0); } catch (_) {} }
+      // Only delete old playlists AFTER the new one has been saved
+      for (const old of oldPlaylists) {
+        if (!savedId || old.playlist_id !== savedId) {
+          await fetch(`/api/playlists/${encodeURIComponent(old.playlist_id)}`, { method: 'DELETE' }).catch(() => {});
+        }
+      }
       closePlaylistModal();
       showToast(started ? '✓ Saved. Loading your catalog now. This can take a few minutes.' : '✓ Playlist saved.');
       await refreshAppStatus();

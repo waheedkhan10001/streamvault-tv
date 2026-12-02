@@ -63,6 +63,7 @@ async function newTv(browser, token, email, nativeStart = {}) {
         if (path === '/api/state') return j({ ok: true, totalCatalogCount: n.total, credentials: n.creds, syncStatus: { isSyncing: n.sync.isSyncing, phase: n.sync.phase, error: n.sync.error }, parentalControl: {}, profiles, activeProfile: profiles[0] });
         if (path === '/api/status') return j({ ok: true, credentials: n.creds, catalogCount: n.total });
         if (path === '/api/session') return j({ ok: true, authenticated: true, token });
+        if (path === '/api/verify-credentials') { n.calls.push(['verify', JSON.parse(body || '{}')]); return n.failVerify ? j({ ok: false, error: n.failVerify }) : j({ ok: true }); }
         if (path === '/api/save-credentials') { const b = JSON.parse(body || '{}'); n.calls.push(['save', b]); n.creds = { serverUrl: b.serverUrl, username: b.username, password: b.password, hasPassword: !!b.password, playlistName: b.playlistName }; n.sync = { isSyncing: true, phase: 'Connecting…', error: null }; return j({ ok: true }); }
         if (path === '/api/sync-now') { n.calls.push(['sync']); if (!n.creds.serverUrl) return j({ ok: false, error: 'No working IPTV playlist to check. Add one under IPTV Playlists first.' }); return j({ ok: true }); }
         if (path === '/api/clear-playlist') { n.calls.push(['clear']); n.creds = {}; n.total = 0; return j({ success: true }); }
@@ -138,6 +139,16 @@ async function run() {
   check('the cloud record has the new username', sqlite.prepare('SELECT username FROM playlists').get().username === 'newuser');
   const sv2 = await lastSave(tv);
   check('TV got the new username AND the old password (left blank in the form)', sv2.username === 'newuser' && sv2.password === 'p@ss word#1', JSON.stringify(sv2));
+
+  console.log('\n4b. Replacing with a bad login keeps the working playlist intact');
+  await openSettings(tv);
+  await tv.evaluate(() => { window.__n.failVerify = 'The IPTV server refused the login (HTTP 403).'; });
+  await tv.evaluate(() => document.getElementById('btnAddPlaylistBtn').click()); await sleep(300);
+  await tv.evaluate(() => { for (const [id, v] of [['inpPlaylistName', 'Broken'], ['inpPlaylistServer', 'http://bad.example.com:8080'], ['inpPlaylistUser', 'badu'], ['inpPlaylistPass', 'badp']]) { const i = document.getElementById(id); i.removeAttribute('readonly'); i.value = v; } });
+  await tv.evaluate(() => document.getElementById('btnSavePlaylist').click()); await sleep(600);
+  const kept = sqlite.prepare('SELECT username FROM playlists WHERE removed_at = 0 OR removed_at IS NULL').all();
+  check('failed login check does NOT delete the working playlist', kept.length === 1 && kept[0].username === 'newuser', JSON.stringify(kept));
+  await tv.evaluate(() => { window.__n.failVerify = ''; closePlaylistModal(); }); await sleep(200);
 
   console.log('\n5. No On/Off switch; adding another playlist replaces the current one; remove');
   await openSettings(tv);

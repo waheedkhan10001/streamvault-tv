@@ -48,13 +48,15 @@ async function playHeroMovie(dedupKey) {
 
 // The TV engine builds the playable address (the IPTV password never reaches this screen).
 // Returns the address, or '' after showing a clear message when it cannot be built.
-async function resolveStreamUrl(kind, id, ext, announce) {
+async function resolveStreamUrl(kind, id, ext, announce, dedupKey = '') {
   let reply = null;
   try {
+    const payload = { kind: kind, id: String(id == null ? '' : id), ext: ext || '' };
+    if (dedupKey) payload.dedupKey = String(dedupKey);
     const res = await fetch('/api/stream-url', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ kind: kind, id: String(id == null ? '' : id), ext: ext || '' })
+      body: JSON.stringify(payload)
     });
     reply = await res.json();
   } catch (_) {}
@@ -108,7 +110,7 @@ async function startMoviePlayback(dedupKey, verIdx = 0, startOffsetMs = 0, episo
     }
   }
 
-  const directUrl = await resolveStreamUrl(typePart, streamId, ext, true);
+  const directUrl = await resolveStreamUrl(typePart, streamId, ext, true, item.dedupKey);
   if (!directUrl) return;
   const movieDurationMs = (item.runtimeMins && item.runtimeMins > 0) ? (item.runtimeMins * 60 * 1000) : (item.durationMs > 0 ? item.durationMs : 0);
 
@@ -458,7 +460,7 @@ async function renderSearchSuggestions(query = '', autoChips = []) {
       </div>
       <div class="search-suggestions-list" id="searchSuggestionsList">
         ${recentItems.map(item => `
-          <div tabindex="0" class="search-suggestion-item is-history tv-focusable" data-query="${escapeHtml(item)}" onclick="if(!historyLongPressTriggered) applySearchSuggestion('${escapeHtml(item)}')" onfocus="playNavSound()">
+          <div tabindex="0" class="search-suggestion-item is-history tv-focusable" data-query="${escapeHtml(item)}" onclick="if(!historyLongPressTriggered) applySearchSuggestion(${jsArg(item)})" onfocus="playNavSound()">
             <div class="suggestion-left">
               <span class="suggestion-icon" style="color:var(--theme-border);">🕒</span>
               <span>${escapeHtml(item)}</span>
@@ -492,7 +494,7 @@ async function renderSearchSuggestions(query = '', autoChips = []) {
 
   matchingHistory.forEach(item => {
     html += `
-      <div tabindex="0" class="search-suggestion-item is-history tv-focusable" data-query="${escapeHtml(item)}" onclick="if(!historyLongPressTriggered) applySearchSuggestion('${escapeHtml(item)}')" onfocus="playNavSound()">
+      <div tabindex="0" class="search-suggestion-item is-history tv-focusable" data-query="${escapeHtml(item)}" onclick="if(!historyLongPressTriggered) applySearchSuggestion(${jsArg(item)})" onfocus="playNavSound()">
         <div class="suggestion-left">
           <span class="suggestion-icon" style="color:var(--theme-border);">🕒</span>
           <span>${escapeHtml(item)}</span>
@@ -504,7 +506,7 @@ async function renderSearchSuggestions(query = '', autoChips = []) {
 
   cleanChips.forEach(chip => {
     html += `
-      <div tabindex="0" class="search-suggestion-item tv-focusable" data-query="${escapeHtml(chip)}" onclick="applySearchSuggestion('${escapeHtml(chip)}')" onfocus="playNavSound()">
+      <div tabindex="0" class="search-suggestion-item tv-focusable" data-query="${escapeHtml(chip)}" onclick="applySearchSuggestion(${jsArg(chip)})" onfocus="playNavSound()">
         <div class="suggestion-left">
           <span class="suggestion-icon" style="color:#9CA3AF;">🔍</span>
           <span>${escapeHtml(chip)}</span>
@@ -679,7 +681,18 @@ window.lockParentalControls = async function() {
     if (appStatus && appStatus.parentalControl) {
       appStatus.parentalControl.isLocked = true;
       appStatus.parentalControl.showAdult = false;
-    appStatus.parentalControl.showExtras = false;
+      appStatus.parentalControl.showExtras = false;
+    }
+    const detOv = document.getElementById('detailOverlay');
+    const detOpen = detOv && detOv.style.display !== 'none' && detOv.style.display !== '';
+    const detRestricted = selectedDetailItem && (selectedDetailItem.isAdult || selectedDetailItem.isExtra);
+    if (detOpen && (detRestricted || currentTab === 'VAULT_18' || currentTab === 'EXTRAS')) {
+      if (typeof closeDetailModal === 'function') closeDetailModal();
+      selectedDetailItem = null;
+    }
+    const pOv = document.getElementById('playerOverlay');
+    if (pOv && pOv.style.display === 'flex' && (detRestricted || currentTab === 'VAULT_18' || currentTab === 'EXTRAS')) {
+      if (typeof exitPlayer === 'function') exitPlayer();
     }
     renderSidebar();
     if (currentTab === 'VAULT_18' || currentTab === 'EXTRAS') {
@@ -723,6 +736,8 @@ async function openParentalPinModal(context = { action: 'unlock' }) {
   if (title) {
     if (isCreatingPinMode) {
       title.innerText = 'Create Master PIN';
+    } else if (context.title) {
+      title.innerText = context.title;
     } else {
       title.innerText = context.action === 'disable_kids' ? 'Master PIN Required' : 'Parental Control';
     }
@@ -731,6 +746,8 @@ async function openParentalPinModal(context = { action: 'unlock' }) {
   if (sub) {
     if (isCreatingPinMode) {
       sub.innerText = 'Set a 4-digit Master PIN to protect adult content & settings';
+    } else if (context.subtitle) {
+      sub.innerText = context.subtitle;
     } else {
       sub.innerText = context.action === 'disable_kids' ? 'Enter Master PIN to disable Kids Mode' : ('Enter 4-digit Master PIN to unlock ' + (context.target === 'extras' ? 'Extras' : '18+ Vault'));
     }
@@ -783,7 +800,7 @@ function updatePinDots() {
 
 async function verifyParentalPin() {
   try {
-    const isDisableKids = parentalPinContext && parentalPinContext.action === 'disable_kids';
+    const isVerifyOnly = parentalPinContext && (parentalPinContext.action === 'disable_kids' || parentalPinContext.action === 'verify');
 
     if (isCreatingPinMode) {
       const res = await fetch('/api/parental-pin', {
@@ -798,7 +815,7 @@ async function verifyParentalPin() {
         isCreatingPinMode = false;
         const pinUsed = enteredPin;
         closeParentalPinModal();
-        if (isDisableKids) {
+        if (isVerifyOnly) {
           if (typeof parentalPinContext.onComplete === 'function') {
             parentalPinContext.onComplete(pinUsed);
           }
@@ -827,7 +844,7 @@ async function verifyParentalPin() {
       }
     }
 
-    const actionParam = isDisableKids ? 'verify' : 'unlock';
+    const actionParam = isVerifyOnly ? 'verify' : 'unlock';
     const res = await fetch('/api/parental-pin', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
@@ -837,7 +854,7 @@ async function verifyParentalPin() {
     if (d.success || d.ok) {
       const pinUsed = enteredPin;
       closeParentalPinModal();
-      if (isDisableKids) {
+      if (isVerifyOnly) {
         if (typeof parentalPinContext.onComplete === 'function') {
           parentalPinContext.onComplete(pinUsed);
         }

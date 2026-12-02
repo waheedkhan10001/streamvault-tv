@@ -176,6 +176,8 @@ async function catalogNoticeHtml() {
 }
 
 async function loadHome(vp, navSeq) {
+  vp = vp || document.getElementById('mainViewport');
+  if (!vp) return;
   try {
     const res = await fetch('/api/home');
     const data = await res.json();
@@ -217,8 +219,8 @@ async function loadHome(vp, navSeq) {
           </div>
           <div class="hero-plot">${escapeHtml(hero.plot || 'No synopsis available.')}</div>
           <div class="hero-actions">
-            <button tabindex="0" class="btn btn-primary tv-focusable" onclick="playHeroMovie('${hero.dedupKey}')">Play Movie</button>
-            <button tabindex="0" class="btn tv-focusable" onclick="openDetailModal('${hero.dedupKey}')">More Info</button>
+            <button tabindex="0" class="btn btn-primary tv-focusable" onclick="playHeroMovie(${jsArg(hero.dedupKey)})">Play Movie</button>
+            <button tabindex="0" class="btn tv-focusable" onclick="openDetailModal(${jsArg(hero.dedupKey)})">More Info</button>
           </div>
         </div>
       </div>
@@ -232,11 +234,11 @@ async function loadHome(vp, navSeq) {
           <div class="row-title">${escapeHtml(row.title)}</div>
         </div>
         <div class="row-strip-wrapper">
-          <button class="chevron-btn chevron-left" onclick="scrollRow('rowStrip_${rIdx}', -700)">‹</button>
+          <button class="chevron-btn chevron-left" onclick="scrollRow(${jsArg('rowStrip_' + rIdx)}, -700)">‹</button>
           <div class="poster-strip" id="rowStrip_${rIdx}">
             ${(row.items || []).map((m) => renderPosterCard(m)).join('')}
           </div>
-          <button class="chevron-btn chevron-right" onclick="scrollRow('rowStrip_${rIdx}', 700)">›</button>
+          <button class="chevron-btn chevron-right" onclick="scrollRow(${jsArg('rowStrip_' + rIdx)}, 700)">›</button>
         </div>
       </div>
     `;
@@ -277,7 +279,7 @@ function renderPosterCard(m) {
   const progressPct = hasProgress ? Math.min(100, Math.max(5, Math.round((m.resumePositionMs / m.durationMs) * 100))) : 0;
 
   return `
-    <div tabindex="0" class="poster-card tv-focusable ${isSeries ? 'is-series' : ''}" onfocus="playNavSound()" onclick="openDetailModal('${m.dedupKey}')">
+    <div tabindex="0" class="poster-card tv-focusable ${isSeries ? 'is-series' : ''}" onfocus="playNavSound()" onclick="openDetailModal(${jsArg(m.dedupKey)})">
       <div class="poster-img-wrap">
         ${m.posterUrl
           ? `<img src="${m.posterUrl}" loading="lazy" decoding="async" onerror="this.style.display='none';this.nextElementSibling.style.display='flex';" />
@@ -355,7 +357,7 @@ function loadSuperFilter(vp, titleOverride = 'Search') {
             <div class="filter-floating-dropdown" id="dropAdultCat">
               <div tabindex="0" class="dropdown-option tv-focusable ${!filterState.categoryFilter ? 'selected' : ''}" onclick="selectFilterAdultCategory('')" onfocus="playNavSound()">All Studios / Categories</div>
               ${ADULT_CATEGORIES.map((c) => `
-                <div tabindex="0" class="dropdown-option tv-focusable ${filterState.categoryFilter === c ? 'selected' : ''}" onclick="selectFilterAdultCategory('${c}')" onfocus="playNavSound()">
+                <div tabindex="0" class="dropdown-option tv-focusable ${filterState.categoryFilter === c ? 'selected' : ''}" onclick="selectFilterAdultCategory(${jsArg(c)})" onfocus="playNavSound()">
                   <span>${c}</span>
                   ${filterState.categoryFilter === c ? '<span>✓</span>' : ''}
                 </div>
@@ -372,7 +374,7 @@ function loadSuperFilter(vp, titleOverride = 'Search') {
             <div class="filter-floating-dropdown" id="dropAdultYear">
               <div tabindex="0" class="dropdown-option tv-focusable ${!filterState.yearFilter && !filterState.decade ? 'selected' : ''}" onclick="selectFilterYear(null)" onfocus="playNavSound()">All Years</div>
               ${[2026, 2025, 2024, 2023, 2022, 2021, 2020].map((y) => `
-                <div tabindex="0" class="dropdown-option tv-focusable ${filterState.yearFilter === y ? 'selected' : ''}" onclick="selectFilterYear(${y})" onfocus="playNavSound()">${y}</div>
+                <div tabindex="0" class="dropdown-option tv-focusable ${filterState.yearFilter === y ? 'selected' : ''}" onclick="selectFilterYear(${Number(y) || 0})" onfocus="playNavSound()">${y}</div>
               `).join('')}
               <div tabindex="0" class="dropdown-option tv-focusable ${filterState.decade === 2010 ? 'selected' : ''}" onclick="selectFilterYear(2010)" onfocus="playNavSound()">2010s</div>
             </div>
@@ -422,7 +424,7 @@ function loadSuperFilter(vp, titleOverride = 'Search') {
             <div class="filter-floating-dropdown" id="dropGenre">
               <div tabindex="0" class="dropdown-option tv-focusable ${filterState.includedGenres.length === 0 ? 'selected' : ''}" onclick="selectFilterGenre('')" onfocus="playNavSound()">All Genres</div>
               ${ALL_GENRES.map((g) => `
-                <div tabindex="0" class="dropdown-option tv-focusable ${filterState.includedGenres.includes(g) ? 'selected' : ''}" onclick="selectFilterGenre('${g}')" onfocus="playNavSound()">
+                <div tabindex="0" class="dropdown-option tv-focusable ${filterState.includedGenres.includes(g) ? 'selected' : ''}" onclick="selectFilterGenre(${jsArg(g)})" onfocus="playNavSound()">
                   <span>${g}</span>
                   ${filterState.includedGenres.includes(g) ? '<span>✓</span>' : ''}
                 </div>
@@ -454,7 +456,7 @@ function loadSuperFilter(vp, titleOverride = 'Search') {
             <div class="filter-floating-dropdown" id="dropLang">
               <div tabindex="0" class="dropdown-option tv-focusable ${filterState.selectedLanguages.length === 0 ? 'selected' : ''}" onclick="selectFilterLang('')" onfocus="playNavSound()">All Languages</div>
               ${ALL_LANGS.map((l) => `
-                <div tabindex="0" class="dropdown-option tv-focusable ${filterState.selectedLanguages.includes(l) ? 'selected' : ''}" onclick="selectFilterLang('${l}')" onfocus="playNavSound()">
+                <div tabindex="0" class="dropdown-option tv-focusable ${filterState.selectedLanguages.includes(l) ? 'selected' : ''}" onclick="selectFilterLang(${jsArg(l)})" onfocus="playNavSound()">
                   <span>${l}</span>
                   ${filterState.selectedLanguages.includes(l) ? '<span>✓</span>' : ''}
                 </div>
