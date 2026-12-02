@@ -13,6 +13,10 @@ android {
         targetSdk = 34
         versionCode = 7
         versionName = "2.9.2"
+
+        val cloudBase = (project.findProperty("cloudBase") as? String)?.trim()?.removeSuffix("/")
+            ?.takeIf { it.isNotBlank() } ?: "https://streamvault-sync.streamvault-app.workers.dev"
+        buildConfigField("String", "CLOUD_BASE_URL", "\"$cloudBase\"")
     }
 
     signingConfigs {

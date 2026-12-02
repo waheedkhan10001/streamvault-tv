@@ -185,6 +185,9 @@ class MainActivity : Activity() {
         fun getAppVersion(): String = BuildConfig.VERSION_NAME
 
         @JavascriptInterface
+        fun getCloudBaseUrl(): String = BuildConfig.CLOUD_BASE_URL
+
+        @JavascriptInterface
         fun handleApiRequest(method: String, path: String, body: String): String {
             return activity.apiRouter.handle(method, path, body)
         }

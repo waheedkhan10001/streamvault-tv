@@ -10,6 +10,7 @@ import com.streamvault.tv.data.MediaItem
 import com.streamvault.tv.data.MediaType
 import com.streamvault.tv.data.PreferencesManager
 import com.streamvault.tv.data.StreamVaultDatabase
+import com.streamvault.tv.data.LiveChannel
 import com.streamvault.tv.data.SuperFilterState
 import com.streamvault.tv.data.XtreamCredentials
 import kotlinx.coroutines.CoroutineScope
@@ -432,6 +433,75 @@ class RobolectricSecurityAndContentTest {
         )
         assertEquals(2, okAttempts)
         assertEquals("Action", recovered?.get("9"))
+    }
+
+    @Test
+    fun testPerProfileRatingsAndProgressStayIsolated() {
+        val m = createTestMediaItem("iso_mov", "Isolated Title", certification = "PG", isAdult = false)
+        db.upsertMediaBatch(listOf(m), markNewIfInserted = false)
+        val p1 = db.createProfile("User One", "#7C3AED", "purple", false, requestedId = "prof_iso_1")!!
+        val p2 = db.createProfile("User Two", "#059669", "purple", false, requestedId = "prof_iso_2")!!
+        assertEquals("prof_iso_1", p1.id)
+        assertEquals("prof_iso_2", p2.id)
+
+        db.setUserStarRating("iso_mov", 4.0, p1.id)
+        db.savePlaybackProgress("iso_mov", 600_000L, 600_000L, p1.id, explicitWatched = true)
+
+        val globalItem = db.getItemByDedupKey("iso_mov")!!
+        assertEquals(8.0, globalItem.rating, 0.01)
+        assertFalse(globalItem.isWatched)
+
+        val p2Item = db.getItemByDedupKey("iso_mov", p2.id)!!
+        assertEquals(8.0, p2Item.rating, 0.01)
+        assertEquals(0.0, p2Item.userRating, 0.01)
+        assertFalse(p2Item.isWatched)
+
+        val p1Item = db.getItemByDedupKey("iso_mov", p1.id)!!
+        assertEquals(4.0, p1Item.userRating, 0.01)
+        assertTrue(p1Item.isWatched)
+    }
+
+    @Test
+    fun testExplicitSyncStatesLivePaginationAndUpdateCheck() {
+        db.upsertMediaBatch(
+            listOf(createTestMediaItem("sync_mov", "Sync Movie", certification = "PG", isAdult = false)),
+            markNewIfInserted = false
+        )
+        db.upsertLiveChannels(
+            listOf(
+                LiveChannel("c1", "Ch 1", categoryName = "News"),
+                LiveChannel("c2", "Ch 2", categoryName = "News"),
+                LiveChannel("c3", "Ch 3", categoryName = "News"),
+                LiveChannel("c4", "Ch 4", categoryName = "News")
+            )
+        )
+        val router = makeRouter()
+
+        val wlTrue = JSONObject(router.handle("POST", "/api/watchlist/toggle", """{"dedupKey":"sync_mov","inWatchlist":true}"""))
+        assertTrue(wlTrue.optBoolean("inWatchlist", false))
+        val wlStillTrue = JSONObject(router.handle("POST", "/api/watchlist/toggle", """{"dedupKey":"sync_mov","inWatchlist":true}"""))
+        assertTrue(wlStillTrue.optBoolean("inWatchlist", false))
+
+        JSONObject(router.handle("POST", "/api/progress", """{"dedupKey":"sync_mov","positionMs":0,"durationMs":600000,"isWatched":true}"""))
+        assertTrue(db.getItemByDedupKey("sync_mov", router.handle("GET", "/api/profiles", "").let { JSONObject(it).getString("activeProfileId") })!!.isWatched)
+        JSONObject(router.handle("POST", "/api/progress", """{"dedupKey":"sync_mov","positionMs":5000,"durationMs":600000,"isWatched":false}"""))
+        val pId = JSONObject(router.handle("GET", "/api/profiles", "")).getString("activeProfileId")
+        assertFalse(db.getItemByDedupKey("sync_mov", pId)!!.isWatched)
+
+        JSONObject(router.handle("POST", "/api/rate", """{"dedupKey":"sync_mov","rating":5}"""))
+        assertEquals(5.0, db.getItemByDedupKey("sync_mov", pId)!!.userRating, 0.01)
+        JSONObject(router.handle("POST", "/api/rate", """{"dedupKey":"sync_mov","rating":0}"""))
+        assertEquals(0.0, db.getItemByDedupKey("sync_mov", pId)!!.userRating, 0.01)
+
+        val livePage = JSONObject(router.handle("GET", "/api/live?tab=ALL&limit=2&offset=1", ""))
+        assertEquals(2, livePage.getJSONArray("channels").length())
+        assertEquals(4, livePage.getInt("totalMatched"))
+        assertTrue(livePage.getBoolean("hasMore"))
+
+        assertTrue(router.isVersionNewer("2.10.0", "2.9.2"))
+        assertFalse(router.isVersionNewer("2.9.2", "2.9.2"))
+        assertFalse(router.isVersionNewer("2.9.1", "2.9.2"))
+        router.shutdown()
     }
 
     // =========================================================================

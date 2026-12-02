@@ -1624,6 +1624,54 @@ class StreamVaultDatabase(context: Context) :
         return newState
     }
 
+    fun setWatchlistState(dedupKey: String, inWatchlist: Boolean, profileId: String = ""): Boolean {
+        if (isAdultItem(dedupKey)) return false
+        val db = writableDatabase
+        val now = System.currentTimeMillis()
+        if (profileId.isNotBlank()) {
+            val cv = ContentValues().apply {
+                put("in_watchlist", if (inWatchlist) 1 else 0)
+                put("updated_at", now)
+            }
+            val rows = db.update("profile_media_state", cv, "profile_id = ? AND dedup_key = ?", arrayOf(profileId, dedupKey))
+            if (rows == 0) {
+                cv.put("profile_id", profileId)
+                cv.put("dedup_key", dedupKey)
+                db.insert("profile_media_state", null, cv)
+            }
+        } else {
+            val cv = ContentValues().apply { put("in_watchlist", if (inWatchlist) 1 else 0) }
+            db.update("media_items", cv, "dedup_key = ?", arrayOf(dedupKey))
+        }
+        return inWatchlist
+    }
+
+    fun setWatchedState(dedupKey: String, isWatched: Boolean, profileId: String = ""): Boolean {
+        if (isAdultItem(dedupKey)) return false
+        val db = writableDatabase
+        val now = System.currentTimeMillis()
+        if (profileId.isNotBlank()) {
+            val cv = ContentValues().apply {
+                put("is_watched", if (isWatched) 1 else 0)
+                if (isWatched) put("resume_position_ms", 0L)
+                put("updated_at", now)
+            }
+            val rows = db.update("profile_media_state", cv, "profile_id = ? AND dedup_key = ?", arrayOf(profileId, dedupKey))
+            if (rows == 0) {
+                cv.put("profile_id", profileId)
+                cv.put("dedup_key", dedupKey)
+                db.insert("profile_media_state", null, cv)
+            }
+        } else {
+            val cv = ContentValues().apply {
+                put("is_watched", if (isWatched) 1 else 0)
+                if (isWatched) put("resume_position_ms", 0L)
+            }
+            db.update("media_items", cv, "dedup_key = ?", arrayOf(dedupKey))
+        }
+        return isWatched
+    }
+
     fun toggleWatched(dedupKey: String, profileId: String = ""): Boolean {
         // Phase B Rule: Adult content can never be marked watched
         if (isAdultItem(dedupKey)) return false
@@ -1692,38 +1740,42 @@ class StreamVaultDatabase(context: Context) :
 
     fun setUserStarRating(dedupKey: String, starRating: Double, profileId: String = "") {
         if (isAdultItem(dedupKey)) return
+        if (profileId.isBlank()) return
         val db = writableDatabase
         val now = System.currentTimeMillis()
-        if (profileId.isNotBlank()) {
-            val cv = ContentValues().apply {
-                put("user_rating", starRating)
-                put("updated_at", now)
-            }
-            val rows = db.update("profile_media_state", cv, "profile_id = ? AND dedup_key = ?", arrayOf(profileId, dedupKey))
-            if (rows == 0) {
-                cv.put("profile_id", profileId)
-                cv.put("dedup_key", dedupKey)
-                db.insert("profile_media_state", null, cv)
-            }
+        val cv = ContentValues().apply {
+            put("user_rating", starRating)
+            put("updated_at", now)
         }
-        val cv = ContentValues().apply { put("rating", starRating) }
-        db.update("media_items", cv, "dedup_key = ?", arrayOf(dedupKey))
+        val rows = db.update("profile_media_state", cv, "profile_id = ? AND dedup_key = ?", arrayOf(profileId, dedupKey))
+        if (rows == 0) {
+            cv.put("profile_id", profileId)
+            cv.put("dedup_key", dedupKey)
+            db.insert("profile_media_state", null, cv)
+        }
     }
 
-    fun savePlaybackProgress(dedupKey: String, positionMs: Long, durationMs: Long, profileId: String = ""): Boolean {
+    fun savePlaybackProgress(
+        dedupKey: String,
+        positionMs: Long,
+        durationMs: Long,
+        profileId: String = "",
+        explicitWatched: Boolean? = null
+    ): Boolean {
         // Phase B Rule: Never record progress, resume position, or watched flag for adult titles
         if (isAdultItem(dedupKey)) {
             return false
         }
         val db = writableDatabase
-        val finished = durationMs > 60_000L && positionMs.toDouble() / durationMs.toDouble() >= 0.90
+        val finished = explicitWatched ?: (durationMs > 60_000L && positionMs.toDouble() / durationMs.toDouble() >= 0.90)
         val now = System.currentTimeMillis()
 
         if (profileId.isNotBlank()) {
             val cv = ContentValues().apply {
                 put("resume_position_ms", if (finished) 0L else positionMs)
                 put("duration_ms", durationMs)
-                if (finished) put("is_watched", 1)
+                if (explicitWatched != null) put("is_watched", if (explicitWatched) 1 else 0)
+                else if (finished) put("is_watched", 1)
                 put("updated_at", now)
             }
             val rows = db.update("profile_media_state", cv, "profile_id = ? AND dedup_key = ?", arrayOf(profileId, dedupKey))
@@ -1733,14 +1785,15 @@ class StreamVaultDatabase(context: Context) :
                 cv.put("is_watched", if (finished) 1 else 0)
                 db.insert("profile_media_state", null, cv)
             }
+        } else {
+            val cv = ContentValues().apply {
+                put("resume_position_ms", if (finished) 0L else positionMs)
+                put("duration_ms", durationMs)
+                if (explicitWatched != null) put("is_watched", if (explicitWatched) 1 else 0)
+                else if (finished) put("is_watched", 1)
+            }
+            db.update("media_items", cv, "dedup_key = ?", arrayOf(dedupKey))
         }
-
-        val cv = ContentValues().apply {
-            put("resume_position_ms", if (finished) 0L else positionMs)
-            put("duration_ms", durationMs)
-            if (finished) put("is_watched", 1)
-        }
-        db.update("media_items", cv, "dedup_key = ?", arrayOf(dedupKey))
         return true
     }
 
@@ -2239,7 +2292,13 @@ class StreamVaultDatabase(context: Context) :
         return null
     }
 
-    fun createProfile(name: String, avatarColor: String, theme: String, isKids: Boolean): UserProfile? {
+    fun createProfile(
+        name: String,
+        avatarColor: String,
+        theme: String,
+        isKids: Boolean,
+        requestedId: String? = null
+    ): UserProfile? {
         val db = writableDatabase
         var count = 0
         db.rawQuery("SELECT COUNT(*) FROM profiles", null).use { c ->
@@ -2248,7 +2307,21 @@ class StreamVaultDatabase(context: Context) :
         if (count >= 5) {
             return null // Strict Limit: Max 5 profiles per account
         }
-        val id = "prof_" + java.util.UUID.randomUUID().toString().take(8)
+        val cleanRequested = requestedId?.trim()?.takeIf {
+            it.matches(Regex("^[A-Za-z0-9_-]{3,64}$"))
+        }
+        val requestedExists = if (cleanRequested != null) {
+            db.rawQuery("SELECT 1 FROM profiles WHERE profile_id = ? LIMIT 1", arrayOf(cleanRequested)).use { c ->
+                c.moveToFirst()
+            }
+        } else {
+            false
+        }
+        val id = if (cleanRequested != null && !requestedExists) {
+            cleanRequested
+        } else {
+            "prof_" + java.util.UUID.randomUUID().toString().take(8)
+        }
         val now = System.currentTimeMillis()
         val prof = UserProfile(
             id = id,

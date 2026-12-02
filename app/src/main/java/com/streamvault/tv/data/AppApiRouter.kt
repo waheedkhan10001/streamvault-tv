@@ -119,6 +119,7 @@ class AppApiRouter(
                 method == "POST" && path == "/api/catalog/pull-cloud" -> handlePullCloudCatalog()
                 method == "GET" && path == "/api/sync/status" -> handleGetSyncStatus()
                 method == "GET" && path == "/api/diag" -> handleGetDiag()
+                method == "GET" && path == "/api/check-update" -> handleCheckUpdate()
 
                 // 14. Factory Reset
                 method == "POST" && path == "/api/factory-reset" -> handleFactoryReset()
@@ -447,7 +448,11 @@ class AppApiRouter(
         val activeProf = getActiveUserProfile()
         val obj = JSONObject(bodyStr.ifBlank { "{}" })
         val dedupKey = obj.optString("dedupKey", obj.optString("id", ""))
-        val inWatchlist = db.toggleWatchlist(dedupKey = dedupKey, profileId = activeProf.id)
+        val inWatchlist = if (obj.has("inWatchlist") && !obj.isNull("inWatchlist")) {
+            db.setWatchlistState(dedupKey = dedupKey, inWatchlist = obj.optBoolean("inWatchlist"), profileId = activeProf.id)
+        } else {
+            db.toggleWatchlist(dedupKey = dedupKey, profileId = activeProf.id)
+        }
         return JSONObject().apply {
             put("ok", true)
             put("inWatchlist", inWatchlist)
@@ -458,7 +463,11 @@ class AppApiRouter(
         val activeProf = getActiveUserProfile()
         val obj = JSONObject(bodyStr.ifBlank { "{}" })
         val dedupKey = obj.optString("dedupKey", obj.optString("id", ""))
-        val isWatched = db.toggleWatched(dedupKey = dedupKey, profileId = activeProf.id)
+        val isWatched = if (obj.has("isWatched") && !obj.isNull("isWatched")) {
+            db.setWatchedState(dedupKey = dedupKey, isWatched = obj.optBoolean("isWatched"), profileId = activeProf.id)
+        } else {
+            db.toggleWatched(dedupKey = dedupKey, profileId = activeProf.id)
+        }
         return JSONObject().apply {
             put("ok", true)
             put("isWatched", isWatched)
@@ -471,8 +480,15 @@ class AppApiRouter(
         val dedupKey = obj.optString("dedupKey")
         val positionMs = obj.optLong("positionMs", obj.optLong("position", 0L))
         val durationMs = obj.optLong("durationMs", obj.optLong("duration", 0L))
+        val explicitWatched = if (obj.has("isWatched") && !obj.isNull("isWatched")) obj.optBoolean("isWatched") else null
         if (dedupKey.isNotBlank()) {
-            val ok = db.savePlaybackProgress(dedupKey = dedupKey, positionMs = positionMs, durationMs = durationMs, profileId = activeProf.id)
+            val ok = db.savePlaybackProgress(
+                dedupKey = dedupKey,
+                positionMs = positionMs,
+                durationMs = durationMs,
+                profileId = activeProf.id,
+                explicitWatched = explicitWatched
+            )
             if (!ok) {
                 return """{"ok":false,"error":"Progress recording rejected for adult content"}"""
             }
@@ -485,7 +501,7 @@ class AppApiRouter(
         val obj = JSONObject(bodyStr.ifBlank { "{}" })
         val dedupKey = obj.optString("dedupKey")
         val rating = obj.optDouble("rating", obj.optDouble("stars", 0.0))
-        if (dedupKey.isNotBlank() && rating > 0.0) {
+        if (dedupKey.isNotBlank() && rating >= 0.0) {
             db.setUserStarRating(dedupKey = dedupKey, starRating = rating, profileId = activeProf.id)
         }
         return """{"ok":true}"""
@@ -843,8 +859,18 @@ class AppApiRouter(
                 .forEach { tabsArr.put(JSONObject().put("id", it.first).put("label", it.second)) }
         }
 
+        val totalMatched = channels.size
+        val limitParam = queryParams["limit"]?.toIntOrNull()
+        val offsetParam = (queryParams["offset"]?.toIntOrNull() ?: 0).coerceAtLeast(0)
+        val pagedChannels = if (limitParam != null && limitParam > 0) {
+            channels.drop(offsetParam).take(limitParam)
+        } else {
+            channels
+        }
+        val hasMore = limitParam != null && limitParam > 0 && (offsetParam + pagedChannels.size) < totalMatched
+
         val chArr = JSONArray()
-        for (ch in channels) {
+        for (ch in pagedChannels) {
             chArr.put(JSONObject().apply {
                 put("streamId", ch.streamId)
                 put("name", ch.name)
@@ -860,7 +886,9 @@ class AppApiRouter(
             put("tabs", tabsArr)
             put("currentTab", tab)
             put("channels", chArr)
-            put("matchedCount", channels.size)
+            put("matchedCount", totalMatched)
+            put("totalMatched", totalMatched)
+            put("hasMore", hasMore)
         }.toString()
     }
 
@@ -1158,6 +1186,7 @@ class AppApiRouter(
 
     private fun handleCreateProfile(bodyStr: String): String {
         val json = JSONObject(bodyStr.ifBlank { "{}" })
+        val requestedId = json.optString("id", json.optString("profileId", "")).trim().takeIf { it.isNotBlank() }
         val name = json.optString("name", json.optString("displayName", "")).trim()
         val avatarColor = json.optString("avatarColor", "#8B5CF6")
         val theme = json.optString("theme", "purple")
@@ -1167,7 +1196,7 @@ class AppApiRouter(
             return """{"ok":false,"error":"Profile name required"}"""
         }
 
-        val prof = db.createProfile(name, avatarColor, theme, isKids)
+        val prof = db.createProfile(name, avatarColor, theme, isKids, requestedId)
             ?: return """{"ok":false,"error":"Maximum 5 profiles allowed"}"""
 
         return JSONObject().apply {
@@ -1309,7 +1338,7 @@ class AppApiRouter(
             }
             if (code !in 200..299) {
                 val msg = when (code) {
-                    401, 403 -> "The IPTV server refused the login (HTTP $code). Check username and password"
+                    401, 403, 512 -> "The IPTV server refused the login (HTTP $code). Check username and password"
                     404 -> "The IPTV server address is wrong (HTTP 404). Check the Server URL"
                     else -> "The IPTV server answered HTTP $code"
                 }
@@ -1694,6 +1723,73 @@ class AppApiRouter(
             arr.put(json)
         }
         return arr
+    }
+
+    internal fun isVersionNewer(latest: String, current: String): Boolean {
+        fun parts(v: String): List<Int> {
+            val core = v.trim().removePrefix("v").removePrefix("V").substringBefore("-")
+            if (core.isBlank()) return emptyList()
+            return core.split(".").map { it.filter(Char::isDigit).toIntOrNull() ?: 0 }
+        }
+        val a = parts(latest)
+        val b = parts(current)
+        if (a.isEmpty() || b.isEmpty()) return false
+        val len = maxOf(a.size, b.size)
+        for (i in 0 until len) {
+            val av = a.getOrElse(i) { 0 }
+            val bv = b.getOrElse(i) { 0 }
+            if (av != bv) return av > bv
+        }
+        return false
+    }
+
+    private fun handleCheckUpdate(): String {
+        val currentVersion = com.streamvault.tv.BuildConfig.VERSION_NAME
+        val defaultUrl = "https://github.com/waheedkhan10001/streamvault-tv/releases"
+        return try {
+            val conn = (java.net.URL("https://api.github.com/repos/waheedkhan10001/streamvault-tv/releases/latest").openConnection() as java.net.HttpURLConnection).apply {
+                requestMethod = "GET"
+                setRequestProperty("Accept", "application/vnd.github+json")
+                setRequestProperty("User-Agent", "StreamVaultTV/$currentVersion")
+                connectTimeout = 5000
+                readTimeout = 5000
+            }
+            val code = conn.responseCode
+            val body = try {
+                (if (code in 200..299) conn.inputStream else conn.errorStream)?.bufferedReader()?.use { it.readText() } ?: ""
+            } finally {
+                conn.disconnect()
+            }
+            if (code !in 200..299) {
+                return JSONObject().apply {
+                    put("ok", false)
+                    put("currentVersion", currentVersion)
+                    put("updateAvailable", false)
+                    put("releaseUrl", defaultUrl)
+                    put("error", if (code == 404) "No published releases found" else "GitHub returned HTTP $code")
+                }.toString()
+            }
+            val json = JSONObject(body)
+            val tag = json.optString("tag_name", "").trim()
+            val cleanLatest = tag.removePrefix("v").removePrefix("V")
+            val releaseUrl = json.optString("html_url", defaultUrl).ifBlank { defaultUrl }
+            val available = cleanLatest.isNotBlank() && isVersionNewer(cleanLatest, currentVersion)
+            JSONObject().apply {
+                put("ok", true)
+                put("currentVersion", currentVersion)
+                put("latestVersion", cleanLatest.ifBlank { currentVersion })
+                put("updateAvailable", available)
+                put("releaseUrl", releaseUrl)
+            }.toString()
+        } catch (e: Exception) {
+            JSONObject().apply {
+                put("ok", false)
+                put("currentVersion", currentVersion)
+                put("updateAvailable", false)
+                put("releaseUrl", defaultUrl)
+                put("error", e.message ?: "Offline")
+            }.toString()
+        }
     }
 
     private fun parseQueryParams(query: String): Map<String, String> {
