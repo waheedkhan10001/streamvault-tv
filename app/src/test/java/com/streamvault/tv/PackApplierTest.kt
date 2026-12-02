@@ -128,4 +128,22 @@ class PackApplierTest {
         assertEquals(setOf("c", "d", "e"), res.toSet())
         assertEquals("e", res.last())
     }
+
+    @Test
+    fun nameMatchingRequiresSameKind() {
+        // "The Show" (2010) in pack is type='tv', and "Finding Nemo" (2003) in pack is type='movie' with kids_ok=1.
+        // A MOVIE named "The Show" and a SERIES named "Finding Nemo" must NOT match the opposite kind.
+        db.upsertMediaBatch(
+            listOf(
+                item("movie_the_show", "The Show", 2010, type = MediaType.MOVIE),
+                item("series_finding_nemo", "Finding Nemo", 2003, type = MediaType.SERIES)
+            ),
+            markNewIfInserted = false
+        )
+        val r = PackApplier(db, packFile).applyAll()
+        assertEquals(0, r.applied)
+        assertEquals(2, r.unmatched)
+        val kids = db.queryMedia(SuperFilterState(), isKids = true, isAdultVaultUnlocked = false, isVaultTab = false)
+        assertTrue(kids.isEmpty())
+    }
 }

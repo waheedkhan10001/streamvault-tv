@@ -132,8 +132,12 @@ class CatalogSyncEngine(
 
         syncJob?.cancel()
         syncJob = scope.launch(importDispatcher) {
-            // Respect 1-Connection Playback Lock
-            if (prefs.isPlaybackActive.get() && !isManual) {
+            // Respect 1-Connection Playback Lock (even for manual sync while streaming)
+            if (prefs.isPlaybackActive.get()) {
+                _syncState.value = _syncState.value.copy(
+                    isSyncing = false,
+                    note = "Paused while video is playing"
+                )
                 return@launch
             }
             val importStartedAt = System.currentTimeMillis()
@@ -144,6 +148,7 @@ class CatalogSyncEngine(
                 var moviesDone = false
                 var seriesDone = false
                 var liveDone = false
+                var categoryFailedCount = 0
                 val prevMovies = db.countMediaOfType(MediaType.MOVIE)
                 val prevSeries = db.countMediaOfType(MediaType.SERIES)
                 val prevLive = db.countLiveChannels()
@@ -158,48 +163,70 @@ class CatalogSyncEngine(
                     URLEncoder.encode(creds.username, "UTF-8")
                 }&password=${URLEncoder.encode(creds.password, "UTF-8")}"
 
-                // 1. Fetch VOD Categories Map
-                _syncState.value = _syncState.value.copy(phase = "Loading Movie Categories...")
-                val vodCatMap = fetchCategoryMap("$baseUrl&action=get_vod_categories")
-
-                // 2. Movies: read and saved in small chunks (Adult / Extras are held back and saved last)
-                _syncState.value = _syncState.value.copy(phase = "Streaming Movies Catalog (Memory-Safe)...", stage = "Movies", processedItems = 0, estimatedTotal = 0)
-                val newMovies = streamAndSaveMedia(
-                    url = "$baseUrl&action=get_vod_streams",
-                    mediaType = MediaType.MOVIE,
-                    categoryMap = vodCatMap,
-                    markNew = !isFirstSync,
-                    ctx = ctx,
-                    stageLabel = "Movies"
-                )
-                moviesDone = true
-                onCatalogUpdated()
+                // 1 & 2. Movies: load category map first (retry; skip stage on failure so adult titles are never misclassified)
+                var newMovies = 0
+                if (!prefs.isPlaybackActive.get()) {
+                    _syncState.value = _syncState.value.copy(phase = "Loading Movie Categories...")
+                    val vodCatMap = fetchCategoryMap("$baseUrl&action=get_vod_categories")
+                    if (vodCatMap == null) {
+                        categoryFailedCount++
+                        DiagLog.add("Skipping Movies: category list failed to load")
+                    } else if (!prefs.isPlaybackActive.get()) {
+                        _syncState.value = _syncState.value.copy(phase = "Streaming Movies Catalog (Memory-Safe)...", stage = "Movies", processedItems = 0, estimatedTotal = 0)
+                        newMovies = streamAndSaveMedia(
+                            url = "$baseUrl&action=get_vod_streams",
+                            mediaType = MediaType.MOVIE,
+                            categoryMap = vodCatMap,
+                            markNew = !isFirstSync,
+                            ctx = ctx,
+                            stageLabel = "Movies"
+                        )
+                        moviesDone = true
+                        onCatalogUpdated()
+                    }
+                }
 
                 // 3. Series
                 var newSeries = 0
                 if (!prefs.isPlaybackActive.get()) {
-                    _syncState.value = _syncState.value.copy(phase = "Streaming TV Series Catalog...", stage = "Series", processedItems = 0, estimatedTotal = 0)
+                    _syncState.value = _syncState.value.copy(phase = "Loading Series Categories...")
                     val seriesCatMap = fetchCategoryMap("$baseUrl&action=get_series_categories")
-                    newSeries = streamAndSaveMedia(
-                        url = "$baseUrl&action=get_series",
-                        mediaType = MediaType.SERIES,
-                        categoryMap = seriesCatMap,
-                        markNew = !isFirstSync,
-                        ctx = ctx,
-                        stageLabel = "Series"
-                    )
-                    seriesDone = true
-                    _syncState.value = _syncState.value.copy(newlyAddedCount = newMovies + newSeries)
-                    onCatalogUpdated()
+                    if (seriesCatMap == null) {
+                        categoryFailedCount++
+                        DiagLog.add("Skipping Series: category list failed to load")
+                    } else if (!prefs.isPlaybackActive.get()) {
+                        _syncState.value = _syncState.value.copy(phase = "Streaming TV Series Catalog...", stage = "Series", processedItems = 0, estimatedTotal = 0)
+                        newSeries = streamAndSaveMedia(
+                            url = "$baseUrl&action=get_series",
+                            mediaType = MediaType.SERIES,
+                            categoryMap = seriesCatMap,
+                            markNew = !isFirstSync,
+                            ctx = ctx,
+                            stageLabel = "Series"
+                        )
+                        seriesDone = true
+                        _syncState.value = _syncState.value.copy(newlyAddedCount = newMovies + newSeries)
+                        onCatalogUpdated()
+                    }
                 }
 
                 // 4. Live TV
                 if (!prefs.isPlaybackActive.get()) {
-                    _syncState.value = _syncState.value.copy(phase = "Loading Live TV Channels...", stage = "Live TV", processedItems = 0, estimatedTotal = prevLive)
+                    _syncState.value = _syncState.value.copy(phase = "Loading Live TV Categories...")
                     val liveCatMap = fetchCategoryMap("$baseUrl&action=get_live_categories")
-                    streamAndSaveLiveChannels("$baseUrl&action=get_live_streams", liveCatMap, ctx.seenLiveStreams)
-                    liveDone = true
-                    onCatalogUpdated()
+                    if (liveCatMap == null) {
+                        categoryFailedCount++
+                        DiagLog.add("Skipping Live TV: category list failed to load")
+                    } else if (!prefs.isPlaybackActive.get()) {
+                        _syncState.value = _syncState.value.copy(phase = "Loading Live TV Channels...", stage = "Live TV", processedItems = 0, estimatedTotal = prevLive)
+                        streamAndSaveLiveChannels("$baseUrl&action=get_live_streams", liveCatMap, ctx.seenLiveStreams)
+                        liveDone = true
+                        onCatalogUpdated()
+                    }
+                }
+
+                if (!moviesDone && !seriesDone && !liveDone && categoryFailedCount > 0) {
+                    throw IllegalStateException("Could not load provider category lists. Try again later.")
                 }
 
                 // 4b. Adult and Extras titles come LAST
@@ -212,7 +239,7 @@ class CatalogSyncEngine(
                 if (moviesDone && MediaType.MOVIE !in ctx.unchanged) db.foldLooseDuplicates(MediaType.MOVIE)
                 if (seriesDone && MediaType.SERIES !in ctx.unchanged) db.foldLooseDuplicates(MediaType.SERIES)
                 var removedTitles = 0
-                var looksIncomplete = false
+                var looksIncomplete = categoryFailedCount > 0
                 // Safety: if the list is empty or far smaller than before, nothing is deleted
                 fun listLooksComplete(before: Int, nowListed: Int) = before == 0 || (nowListed > 0 && nowListed * 2 >= before)
                 if (moviesDone && MediaType.MOVIE !in ctx.unchanged) {
@@ -277,14 +304,26 @@ class CatalogSyncEngine(
         }
     }
 
-    private fun fetchCategoryMap(url: String): Map<String, String> {
-        val map = mutableMapOf<String, String>()
-        runCatching {
-            val req = Request.Builder().url(url).header("User-Agent", "StreamVaultTV/1.0").build()
-            httpClient.newCall(req).execute().use { resp ->
-                if (!resp.isSuccessful) return map
-                val bodyStr = resp.body?.string() ?: return map
+    private fun httpGetRaw(url: String): String? {
+        val req = Request.Builder().url(url).header("User-Agent", "StreamVaultTV/1.0").build()
+        return httpClient.newCall(req).execute().use { resp ->
+            if (!resp.isSuccessful) null else resp.body?.string()
+        }
+    }
+
+    internal fun fetchCategoryMapWithRetry(
+        url: String,
+        maxAttempts: Int = 3,
+        backoffMs: Long = 500L,
+        sleepFn: (Long) -> Unit = { Thread.sleep(it) },
+        fetchRaw: (String) -> String? = ::httpGetRaw
+    ): Map<String, String>? {
+        for (attempt in 1..maxAttempts) {
+            if (prefs.isPlaybackActive.get()) return null
+            val parsed = runCatching {
+                val bodyStr = fetchRaw(url) ?: return@runCatching null
                 val arr = JSONArray(bodyStr)
+                val map = mutableMapOf<String, String>()
                 for (i in 0 until arr.length()) {
                     val obj = arr.getJSONObject(i)
                     val id = obj.optString("category_id")
@@ -293,10 +332,17 @@ class CatalogSyncEngine(
                         map[id] = name
                     }
                 }
+                map
+            }.getOrNull()
+            if (parsed != null) return parsed
+            if (attempt < maxAttempts) {
+                runCatching { sleepFn(backoffMs * attempt) }
             }
         }
-        return map
+        return null
     }
+
+    private fun fetchCategoryMap(url: String): Map<String, String>? = fetchCategoryMapWithRetry(url)
 
     /**
      * Streams potentially huge JSON arrays (50,000+ movies) using JsonReader
@@ -1271,6 +1317,9 @@ class CatalogSyncEngine(
      * Auto-refreshes Series Episodes from the IPTV server when the user opens a Series detail page.
      */
     suspend fun fetchSeriesEpisodesOnDemand(seriesItem: MediaItem): List<SeriesEpisode> = withContext(Dispatchers.IO) {
+        if (prefs.isPlaybackActive.get()) {
+            return@withContext db.getSeriesEpisodes(seriesItem.primaryStreamId)
+        }
         val creds = prefs.loadCredentials()
         if (!creds.isConfigured) {
             return@withContext db.getSeriesEpisodes(seriesItem.primaryStreamId)

@@ -103,9 +103,9 @@ class PackApplier(private val db: StreamVaultDatabase, private val packDbFile: F
         val norm = appNorm(item.cleanTitle)
         if (norm.length < 2) return null
         for (year in listOf(item.year, 0).distinct()) {
-            // prefer the same kind (movie / series); the name index itself does not know the kind
+            // strict kind match: a movie must never inherit a series' pack entry (or Kids flag), and vice versa
             pack.rawQuery(
-                "SELECT a.pid FROM aliases a JOIN titles t ON t.pid = a.pid WHERE a.norm = ? AND a.year = ? ORDER BY (t.type = ?) DESC LIMIT 1",
+                "SELECT a.pid FROM aliases a JOIN titles t ON t.pid = a.pid WHERE a.norm = ? AND a.year = ? AND t.type = ? LIMIT 1",
                 arrayOf(norm, year.toString(), type)
             ).use {
                 if (it.moveToFirst()) return it.getLong(0)

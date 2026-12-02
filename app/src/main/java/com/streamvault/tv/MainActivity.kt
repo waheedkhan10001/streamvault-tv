@@ -10,7 +10,6 @@ import android.media.AudioAttributes
 import android.media.AudioFormat
 import android.media.AudioManager
 import android.media.AudioTrack
-import android.media.ToneGenerator
 import android.net.Uri
 import android.os.Bundle
 import android.os.Handler
@@ -34,6 +33,7 @@ import androidx.media3.common.Tracks
 import androidx.media3.common.TrackSelectionOverride
 import androidx.media3.common.TrackSelectionParameters
 import androidx.media3.common.util.UnstableApi
+import androidx.media3.datasource.DefaultDataSource
 import androidx.media3.datasource.DefaultHttpDataSource
 import androidx.media3.extractor.DefaultExtractorsFactory
 import androidx.media3.exoplayer.ExoPlayer
@@ -92,17 +92,19 @@ class MainActivity : Activity() {
     private var subtitleColumnLayout: LinearLayout? = null
 
     private var isPlayingVideo = false
+    @Volatile private var currentPlaybackRestricted = false
     private var currentDedupKey: String = ""
     private var currentExpectedDurationMs: Long = 0L
     private val localAssetUrl = "file:///android_asset/tv-ui.html"
     private var resolveStreamThread: Thread? = null
+    private val playbackSessionCounter = java.util.concurrent.atomic.AtomicLong(0L)
+    @Volatile private var activePlaybackSessionId = 0L
 
     lateinit var db: com.streamvault.tv.data.StreamVaultDatabase
     lateinit var prefs: com.streamvault.tv.data.PreferencesManager
     lateinit var syncEngine: com.streamvault.tv.data.CatalogSyncEngine
     lateinit var apiRouter: com.streamvault.tv.data.AppApiRouter
 
-    private var toneGen: ToneGenerator? = null
     private var lastBackPressTime: Long = 0L
     private var exitToast: Toast? = null
 
@@ -180,7 +182,7 @@ class MainActivity : Activity() {
         fun isNative(): Boolean = true
 
         @JavascriptInterface
-        fun getAppVersion(): String = "2.6.0-standalone"
+        fun getAppVersion(): String = BuildConfig.VERSION_NAME
 
         @JavascriptInterface
         fun handleApiRequest(method: String, path: String, body: String): String {
@@ -289,10 +291,6 @@ class MainActivity : Activity() {
                 }
             }
         }, "startup-sync").also { it.isDaemon = true }.start()
-
-        try {
-            toneGen = ToneGenerator(AudioManager.STREAM_MUSIC, 65)
-        } catch (_: Exception) {}
 
         // Immersive TV mode
         window.decorView.systemUiVisibility = (
@@ -403,7 +401,8 @@ class MainActivity : Activity() {
         webView.loadUrl(localAssetUrl)
     }
 
-    private var clickPcmData: ByteArray? = null
+    private var clickAudioTrack: AudioTrack? = null
+    private val clickTrackLock = Any()
 
     private fun initAcousticClick() {
         try {
@@ -423,13 +422,6 @@ class MainActivity : Activity() {
                 byteBuf[i * 2] = (buffer[i].toInt() and 0xFF).toByte()
                 byteBuf[i * 2 + 1] = ((buffer[i].toInt() shr 8) and 0xFF).toByte()
             }
-            clickPcmData = byteBuf
-        } catch (_: Exception) {}
-    }
-
-    fun playAcousticTick() {
-        val data = clickPcmData ?: return
-        try {
             val track = AudioTrack.Builder()
                 .setAudioAttributes(
                     AudioAttributes.Builder()
@@ -440,21 +432,38 @@ class MainActivity : Activity() {
                 .setAudioFormat(
                     AudioFormat.Builder()
                         .setEncoding(AudioFormat.ENCODING_PCM_16BIT)
-                        .setSampleRate(44100)
+                        .setSampleRate(sampleRate)
                         .setChannelMask(AudioFormat.CHANNEL_OUT_MONO)
                         .build()
                 )
-                .setBufferSizeInBytes(data.size)
+                .setBufferSizeInBytes(byteBuf.size)
                 .setTransferMode(AudioTrack.MODE_STATIC)
                 .build()
-            track.write(data, 0, data.size)
-            track.play()
+            track.write(byteBuf, 0, byteBuf.size)
+            clickAudioTrack = track
         } catch (_: Exception) {
+            clickAudioTrack = null
+        }
+    }
+
+    fun playAcousticTick() {
+        synchronized(clickTrackLock) {
             try {
-                val audioManager = getSystemService(Context.AUDIO_SERVICE) as? AudioManager
-                audioManager?.playSoundEffect(android.view.SoundEffectConstants.NAVIGATION_RIGHT, 0.45f)
+                val track = clickAudioTrack
+                if (track != null && track.state == AudioTrack.STATE_INITIALIZED) {
+                    if (track.playState == AudioTrack.PLAYSTATE_PLAYING) {
+                        track.stop()
+                    }
+                    track.reloadStaticData()
+                    track.play()
+                    return
+                }
             } catch (_: Exception) {}
         }
+        try {
+            val audioManager = getSystemService(Context.AUDIO_SERVICE) as? AudioManager
+            audioManager?.playSoundEffect(android.view.SoundEffectConstants.NAVIGATION_RIGHT, 0.45f)
+        } catch (_: Exception) {}
     }
 
     private fun setupPlayerView() {
@@ -896,6 +905,7 @@ class MainActivity : Activity() {
             if (item.isOff) {
                 player.trackSelectionParameters = player.trackSelectionParameters
                     .buildUpon()
+                    .clearOverridesOfType(C.TRACK_TYPE_TEXT)
                     .setTrackTypeDisabled(C.TRACK_TYPE_TEXT, true)
                     .build()
                 flashCenterIndicator("Subtitles: Off")
@@ -970,9 +980,16 @@ class MainActivity : Activity() {
     }
 
     private fun startNativeExoPlayer(url: String, title: String, startMs: Long, dedupKey: String, expectedDurationMs: Long = 0L, containerExt: String = "") {
+        val sessionId = playbackSessionCounter.incrementAndGet()
+        activePlaybackSessionId = sessionId
+        resolveStreamThread?.interrupt()
+        resolveStreamThread = null
+
         isPlayingVideo = true
+        prefs.isPlaybackActive.set(true)
         currentDedupKey = dedupKey
         currentExpectedDurationMs = expectedDurationMs
+        currentPlaybackRestricted = runCatching { db.isRestrictedKey(dedupKey) }.getOrDefault(false)
 
         if (playerView == null) {
             setupPlayerView()
@@ -996,7 +1013,7 @@ class MainActivity : Activity() {
         val isHls = containerExt.equals("m3u8", ignoreCase = true) || url.contains(".m3u8")
 
         // Resolve IPTV 302 redirect on background thread with VLC User-Agent to prevent 509 header loss
-        thread {
+        resolveStreamThread = thread(name = "sv-resolve-$sessionId") {
             var finalPlayUrl = url
             try {
                 val client = OkHttpClient.Builder()
@@ -1014,7 +1031,7 @@ class MainActivity : Activity() {
                     val loc = resp.header("Location")
                     if (!loc.isNullOrBlank()) {
                         finalPlayUrl = loc
-                        Log.i("StreamVault", "Resolved 302 redirect directly to media server: $finalPlayUrl")
+                        Log.i("StreamVault", "Resolved 302 redirect directly to media server")
                     }
                 }
                 resp.close()
@@ -1022,10 +1039,15 @@ class MainActivity : Activity() {
                 Log.w("StreamVault", "Redirect resolution notice: ${e.message}")
             }
 
+            if (Thread.currentThread().isInterrupted || activePlaybackSessionId != sessionId) return@thread
             val onlineSubs = loadOnlineSubtitleConfigs(dedupKey, title)
+            if (Thread.currentThread().isInterrupted || activePlaybackSessionId != sessionId) return@thread
 
             runOnUiThread {
-                if (!isPlayingVideo) return@runOnUiThread
+                if (!isPlayingVideo || activePlaybackSessionId != sessionId) return@runOnUiThread
+                exoPlayer?.stop()
+                exoPlayer?.release()
+                exoPlayer = null
 
                 val httpDataSourceFactory = DefaultHttpDataSource.Factory()
                     .setUserAgent("VLC/3.0.18 LibVLC/3.0.18")
@@ -1040,8 +1062,10 @@ class MainActivity : Activity() {
                 val extractorsFactory = DefaultExtractorsFactory()
                     .setConstantBitrateSeekingEnabled(true)
 
-                val mediaSourceFactory = DefaultMediaSourceFactory(this, extractorsFactory)
-                    .setDataSourceFactory(httpDataSourceFactory)
+                val dataSourceFactory = DefaultDataSource.Factory(this@MainActivity, httpDataSourceFactory)
+
+                val mediaSourceFactory = DefaultMediaSourceFactory(this@MainActivity, extractorsFactory)
+                    .setDataSourceFactory(dataSourceFactory)
 
                 val mediaItemBuilder = MediaItem.Builder()
                     .setUri(Uri.parse(finalPlayUrl))
@@ -1069,7 +1093,12 @@ class MainActivity : Activity() {
                 playerView?.player = player
                 player.setMediaItem(mediaItemBuilder.build())
                 player.addListener(object : Player.Listener {
+                    private var autoSelectedSubtitleOnce = false
+
                     override fun onTracksChanged(tracks: Tracks) {
+                        if (autoSelectedSubtitleOnce) return
+                        if (C.TRACK_TYPE_TEXT in player.trackSelectionParameters.disabledTrackTypes) return
+
                         var hasSelectedSub = false
                         var firstSubGroup: Tracks.Group? = null
                         var firstSubTrackIdx = -1
@@ -1088,7 +1117,12 @@ class MainActivity : Activity() {
                             }
                         }
 
-                        if (!hasSelectedSub && firstSubGroup != null && firstSubTrackIdx >= 0) {
+                        if (hasSelectedSub) {
+                            autoSelectedSubtitleOnce = true
+                            return
+                        }
+                        if (firstSubGroup != null && firstSubTrackIdx >= 0) {
+                            autoSelectedSubtitleOnce = true
                             player.trackSelectionParameters = player.trackSelectionParameters
                                 .buildUpon()
                                 .setTrackTypeDisabled(C.TRACK_TYPE_TEXT, false)
@@ -1216,8 +1250,11 @@ class MainActivity : Activity() {
     }
 
     private fun exitNativePlayer() {
+        activePlaybackSessionId = playbackSessionCounter.incrementAndGet()
         resolveStreamThread?.interrupt()
         resolveStreamThread = null
+        val wasRestricted = currentPlaybackRestricted
+        currentPlaybackRestricted = false
 
         val pos = exoPlayer?.currentPosition ?: 0L
         val dur = if ((exoPlayer?.duration ?: 0L) > 0) exoPlayer?.duration ?: 0L else currentExpectedDurationMs
@@ -1241,10 +1278,13 @@ class MainActivity : Activity() {
         webView.visibility = View.VISIBLE
         webView.requestFocus()
         isPlayingVideo = false
+        prefs.isPlaybackActive.set(false)
 
         // Inform WebView of watch progress to update "Resume" button & save to server
-        val js = "if(window.onPlaybackExited){ window.onPlaybackExited('$currentDedupKey', $pos, $dur); }"
-        webView.evaluateJavascript(js, null)
+        if (!wasRestricted) {
+            val js = "if(window.onPlaybackExited){ window.onPlaybackExited(${org.json.JSONObject.quote(currentDedupKey)}, $pos, $dur); }"
+            webView.evaluateJavascript(js, null)
+        }
     }
 
     override fun dispatchKeyEvent(event: KeyEvent): Boolean {
@@ -1493,7 +1533,9 @@ class MainActivity : Activity() {
 
     override fun onPause() {
         super.onPause()
-        if (isPlayingVideo && exoPlayer != null) {
+        if (isPlayingVideo && currentPlaybackRestricted) {
+            exitNativePlayer()
+        } else if (isPlayingVideo && exoPlayer != null) {
             // F4: Pause playback immediately on background / TV Home
             exoPlayer?.pause()
             val pos = exoPlayer?.currentPosition ?: 0L
@@ -1501,7 +1543,7 @@ class MainActivity : Activity() {
             if (pos > 5000L && currentDedupKey.isNotEmpty()) {
                 val activeProfId = prefs.getActiveProfileId()
                 db.savePlaybackProgress(currentDedupKey, pos, dur, activeProfId)
-                val js = "if(window.recordPlaybackProgress){ window.recordPlaybackProgress('$currentDedupKey', $pos, $dur); }"
+                val js = "if(window.recordPlaybackProgress){ window.recordPlaybackProgress(${org.json.JSONObject.quote(currentDedupKey)}, $pos, $dur); }"
                 webView.evaluateJavascript(js, null)
             }
         }
@@ -1513,14 +1555,16 @@ class MainActivity : Activity() {
 
     override fun onStop() {
         super.onStop()
-        if (isPlayingVideo && exoPlayer != null) {
+        if (isPlayingVideo && currentPlaybackRestricted) {
+            exitNativePlayer()
+        } else if (isPlayingVideo && exoPlayer != null) {
             exoPlayer?.pause()
             val pos = exoPlayer?.currentPosition ?: 0L
             val dur = if ((exoPlayer?.duration ?: 0L) > 0L) exoPlayer!!.duration else currentExpectedDurationMs
             if (pos > 5000L && currentDedupKey.isNotEmpty()) {
                 val activeProfId = prefs.getActiveProfileId()
                 db.savePlaybackProgress(currentDedupKey, pos, dur, activeProfId)
-                val js = "if(window.recordPlaybackProgress){ window.recordPlaybackProgress('$currentDedupKey', $pos, $dur); }"
+                val js = "if(window.recordPlaybackProgress){ window.recordPlaybackProgress(${org.json.JSONObject.quote(currentDedupKey)}, $pos, $dur); }"
                 webView.evaluateJavascript(js, null)
             }
         }
@@ -1530,8 +1574,15 @@ class MainActivity : Activity() {
     }
 
     override fun onDestroy() {
-        toneGen?.release()
-        toneGen = null
+        activePlaybackSessionId = playbackSessionCounter.incrementAndGet()
+        resolveStreamThread?.interrupt()
+        resolveStreamThread = null
+        prefs.isPlaybackActive.set(false)
+        currentPlaybackRestricted = false
+        synchronized(clickTrackLock) {
+            clickAudioTrack?.release()
+            clickAudioTrack = null
+        }
         exitToast?.cancel()
         progressHandler.removeCallbacks(updateProgressRunnable)
         osdHandler.removeCallbacks(hideOsdRunnable)
@@ -1539,6 +1590,8 @@ class MainActivity : Activity() {
         exoPlayer?.release()
         exoPlayer = null
         playerView?.player = null
+        apiRouter.shutdown()
+        apiPool.shutdownNow()
         webView.destroy()
         super.onDestroy()
     }

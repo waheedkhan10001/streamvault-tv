@@ -178,6 +178,7 @@ data class MediaItem(
     val resumePositionMs: Long = 0L,
     val durationMs: Long = 0L,
     val isAdult: Boolean = false,
+    val isExtra: Boolean = false,
     val certification: String = "",
     val ratingSource: String = "",
     val userRating: Double = 0.0,

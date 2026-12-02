@@ -481,7 +481,7 @@ class StreamVaultDatabase(context: Context) :
                     put("versions_json", versionsJson)
                     put("search_blob", searchBlob)
                     put("is_adult", if (isAdult) 1 else 0)
-                    put("is_extra", if (!isAdult && checkIsExtra(item.categoryName)) 1 else 0)
+                    put("is_extra", if (!isAdult && (item.isExtra || checkIsExtra(item.categoryName))) 1 else 0)
                     put("certification", finalCert)
                     // Pack decisions survive a re-sync; titles the pack has not seen use their own age rating
                     put("rating_source", existingRatingSource)
@@ -1411,6 +1411,101 @@ class StreamVaultDatabase(context: Context) :
             "SELECT 1 FROM media_items m WHERE m.dedup_key = ? AND m.is_adult = 0 AND m.is_extra = 0 AND ${ContentCertifications.kidsClause("m.certification")}",
             arrayOf(dedupKey)
         ).use { return it.moveToFirst() }
+    }
+
+    data class ItemAccessFlags(
+        val isAdult: Boolean,
+        val isExtra: Boolean,
+        val isKidsAllowed: Boolean
+    )
+
+    fun getItemAccessFlags(dedupKey: String): ItemAccessFlags? {
+        readableDatabase.rawQuery(
+            "SELECT is_adult, is_extra, kids_ok, certification FROM media_items WHERE dedup_key = ? LIMIT 1",
+            arrayOf(dedupKey)
+        ).use { c ->
+            if (!c.moveToFirst()) return null
+            val isAdult = c.getInt(0) == 1
+            val isExtra = c.getInt(1) == 1
+            val kidsOk = c.getInt(2) == 1
+            val cert = (c.getString(3) ?: "").trim().uppercase(Locale.ROOT)
+            val isKidsAllowed = !isAdult && !isExtra && kidsOk && cert in ContentCertifications.KIDS_CERTIFICATIONS
+            return ItemAccessFlags(isAdult = isAdult, isExtra = isExtra, isKidsAllowed = isKidsAllowed)
+        }
+    }
+
+    private fun findDedupKeyByStreamIdInVersions(streamId: String): String? {
+        val escaped = streamId
+            .replace("!", "!!")
+            .replace("%", "!%")
+            .replace("_", "!_")
+        val pattern = "%\"streamId\":\"$escaped\"%"
+        readableDatabase.rawQuery(
+            "SELECT dedup_key, versions_json FROM media_items WHERE versions_json LIKE ? ESCAPE '!' LIMIT 20",
+            arrayOf(pattern)
+        ).use { c ->
+            while (c.moveToNext()) {
+                val key = c.getString(0)
+                val vJson = c.getString(1) ?: "[]"
+                val matched = runCatching {
+                    val arr = JSONArray(vJson)
+                    (0 until arr.length()).any { arr.getJSONObject(it).optString("streamId") == streamId }
+                }.getOrDefault(false)
+                if (matched) return key
+            }
+        }
+        return null
+    }
+
+    fun getMediaAccessFlagsByStreamId(streamId: String): ItemAccessFlags? {
+        if (streamId.isBlank()) return null
+        readableDatabase.rawQuery(
+            "SELECT dedup_key FROM media_items WHERE primary_stream_id = ? LIMIT 1",
+            arrayOf(streamId)
+        ).use { c ->
+            if (c.moveToFirst()) return getItemAccessFlags(c.getString(0))
+        }
+        val seriesId = readableDatabase.rawQuery(
+            "SELECT series_id FROM series_episodes WHERE episode_id = ? LIMIT 1",
+            arrayOf(streamId)
+        ).use { c -> if (c.moveToFirst()) c.getString(0) else null }
+        if (!seriesId.isNullOrBlank()) {
+            readableDatabase.rawQuery(
+                "SELECT dedup_key FROM media_items WHERE primary_stream_id = ? LIMIT 1",
+                arrayOf(seriesId)
+            ).use { c ->
+                if (c.moveToFirst()) return getItemAccessFlags(c.getString(0))
+            }
+            findDedupKeyByStreamIdInVersions(seriesId)?.let { return getItemAccessFlags(it) }
+        }
+        return findDedupKeyByStreamIdInVersions(streamId)?.let { getItemAccessFlags(it) }
+    }
+
+    fun getLiveChannelGroup(streamId: String): String? {
+        if (streamId.isBlank()) return null
+        readableDatabase.rawQuery(
+            "SELECT name, category_name FROM live_channels WHERE stream_id = ? LIMIT 1",
+            arrayOf(streamId)
+        ).use { c ->
+            if (!c.moveToFirst()) return null
+            val name = c.getString(0) ?: ""
+            val cat = c.getString(1) ?: ""
+            val catLower = cat.lowercase(Locale.ROOT)
+            val adultCatTokens = listOf("xxx", "18+", "adult", "porn")
+            if (adultCatTokens.any { catLower.contains(it) } || checkIsAdult(name, "", cat, "")) return "adult"
+            val extraLiveTokens = listOf("wwe", "24/7 dance", "vibe stage drama", "stage drama", "islamic")
+            if (extraLiveTokens.any { catLower.contains(it) }) return "extras"
+            return "normal"
+        }
+    }
+
+    fun isRestrictedKey(dedupKey: String): Boolean {
+        if (dedupKey.isBlank()) return false
+        if (dedupKey.startsWith("live:")) {
+            val grp = getLiveChannelGroup(dedupKey.removePrefix("live:"))
+            return grp == "adult" || grp == "extras"
+        }
+        return getItemAccessFlags(dedupKey)?.let { it.isAdult || it.isExtra } ?: false
     }
 
     fun isAdultItem(dedupKey: String): Boolean {
@@ -2371,6 +2466,7 @@ class StreamVaultDatabase(context: Context) :
                 val versionsJson = c.getString(c.getColumnIndexOrThrow("versions_json")) ?: "[]"
 
                 val isAdult = c.getColumnIndex("is_adult").let { if (it >= 0) c.getInt(it) == 1 else false }
+                val isExtra = c.getColumnIndex("is_extra").let { if (it >= 0) c.getInt(it) == 1 else false }
                 val cert = c.getColumnIndex("certification").let { if (it >= 0) c.getString(it) ?: "" else "" }
                 val ratingSource = c.getColumnIndex("rating_source").let { if (it >= 0) c.getString(it) ?: "" else "" }
 
@@ -2425,6 +2521,7 @@ class StreamVaultDatabase(context: Context) :
                         resumePositionMs = resumePos,
                         durationMs = durationMs,
                         isAdult = isAdult,
+                        isExtra = isExtra,
                         certification = cert,
                         ratingSource = ratingSource,
                         userRating = userRating,

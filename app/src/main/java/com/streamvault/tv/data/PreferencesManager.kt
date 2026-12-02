@@ -283,15 +283,16 @@ class PreferencesManager(context: Context) {
             .commit()
     }
 
-    fun restorePinHash(hash: String?, salt: String? = null) {
-        if (hash.isNullOrBlank()) return
+    fun restorePinHash(hash: String?, salt: String? = null): Boolean {
+        if (hash.isNullOrBlank() || hasCustomParentalPin()) return false
         val editor = prefs.edit().putString("parental_pin_hash", hash)
         if (!salt.isNullOrBlank()) {
             editor.putString("parental_pin_salt", salt)
         }
         editor.putInt("pin_failed_attempts", 0)
             .putLong("pin_lockout_until", 0L)
-            .apply()
+            .commit()
+        return true
     }
 
     fun resetParentalPinWithAuth(newPin: String): Boolean {
