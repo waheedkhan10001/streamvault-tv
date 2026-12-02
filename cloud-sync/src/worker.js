@@ -1924,9 +1924,9 @@ function renderWebPairingUi(initialCode = '') {
   <!-- Step 1: type the code from the TV (skipped when the QR already carried it) -->
   <section id="viewCode" hidden>
     <h2>Link your TV</h2>
-    <p class="sub">Enter the code shown on your TV screen. It looks like <b>SV-AB12</b>.</p>
+    <p class="sub">Enter the code shown on your TV screen. It looks like <b>SV-ABCDEFGH</b>.</p>
     <label for="tvCode">Code on your TV</label>
-    <input id="tvCode" class="big" maxlength="7" autocomplete="off" autocapitalize="characters" placeholder="SV-XXXX">
+    <input id="tvCode" class="big" maxlength="11" autocomplete="off" autocapitalize="characters" placeholder="SV-XXXXXXXX">
     <button class="btn" id="btnCode">Continue</button>
     <div class="err" id="errCode" hidden></div>
   </section>
