@@ -12,40 +12,32 @@ async function rateLimit(db, key, maxRequests, windowSeconds, consume = true) {
   if (!db) return 'error';
   const now = Date.now();
   try {
-    const record = await db.prepare(
-      `SELECT count, reset_at FROM rate_limits WHERE key = ?`
-    ).bind(key).first();
-
-    if (!record || now > record.reset_at) {
-      if (!consume) return 'ok';
-      const resetAt = now + windowSeconds * 1000;
-      await db.prepare(
-        `INSERT INTO rate_limits (key, count, reset_at) VALUES (?, 1, ?)
-         ON CONFLICT(key) DO UPDATE SET count = 1, reset_at = ?`
-      ).bind(key, resetAt, resetAt).run();
-      return 'ok';
+    if (!consume) {
+      const record = await db.prepare(
+        `SELECT count, reset_at FROM rate_limits WHERE key = ?`
+      ).bind(key).first();
+      if (!record || now > record.reset_at) return 'ok';
+      return record.count >= maxRequests ? 'limited' : 'ok';
     }
-
-    if (record.count >= maxRequests) {
-      return 'limited';
-    }
-
-    if (consume) {
-      await db.prepare(
-        `UPDATE rate_limits SET count = count + 1 WHERE key = ?`
-      ).bind(key).run();
-    }
-    return 'ok';
+    const resetAt = now + windowSeconds * 1000;
+    const row = await db.prepare(
+      `INSERT INTO rate_limits (key, count, reset_at) VALUES (?, 1, ?)
+       ON CONFLICT(key) DO UPDATE SET
+         count = CASE WHEN rate_limits.reset_at <= ? THEN 1 ELSE rate_limits.count + 1 END,
+         reset_at = CASE WHEN rate_limits.reset_at <= ? THEN excluded.reset_at ELSE rate_limits.reset_at END
+       RETURNING count`
+    ).bind(key, resetAt, now, now).first();
+    if (!row || typeof row.count !== 'number') return 'error';
+    return row.count > maxRequests ? 'limited' : 'ok';
   } catch (err) {
     console.error('[RateLimit Error]', err);
     return 'error';
   }
 }
 
-// Standard limiter used by the sign-up / login / verify routes.
-// Fails OPEN: if the rate_limits table is unavailable the request is allowed.
+// Fail-CLOSED rate limiter: errors deny rather than permitting unlimited brute-force (#57).
 async function checkRateLimit(db, key, maxRequests = 15, windowSeconds = 60) {
-  return (await rateLimit(db, key, maxRequests, windowSeconds)) !== 'limited';
+  return (await rateLimit(db, key, maxRequests, windowSeconds)) === 'ok';
 }
 
 // Strict limiter used on every PIN / password-guessable route.
@@ -97,11 +89,42 @@ function maskEmail(email) {
 // (see PreferencesManager.hashPin). The Worker uses the identical scheme so a
 // PIN created on one TV verifies on another once hash AND salt are restored.
 const PIN_RE = /^\d{4}$/;
-const PIN_HASH_RE = /^[0-9a-f]{64}$/;
+const PBKDF2_PIN_HASH_RE = /^pbkdf2:v1:(\d+):([0-9a-f]{64})$/;
+const LEGACY_PIN_HASH_RE = /^[0-9a-f]{64}$/;
+const PIN_HASH_RE = /^(?:pbkdf2:v1:\d+:[0-9a-f]{64}|[0-9a-f]{64})$/;
 const PIN_SALT_RE = /^[A-Za-z0-9-]{8,64}$/;
 
-async function hashPinWithSalt(pin, salt) {
-  return sha256(`${pin}:${salt}`);
+async function hashPinWithSalt(pin, salt, iterations = 100000) {
+  const encoder = new TextEncoder();
+  const keyMaterial = await crypto.subtle.importKey(
+    'raw',
+    encoder.encode(String(pin)),
+    'PBKDF2',
+    false,
+    ['deriveBits']
+  );
+  const derivedBits = await crypto.subtle.deriveBits(
+    { name: 'PBKDF2', salt: encoder.encode(String(salt)), iterations, hash: 'SHA-256' },
+    keyMaterial,
+    256
+  );
+  return `pbkdf2:v1:${iterations}:${bytesToHex(new Uint8Array(derivedBits))}`;
+}
+
+async function verifyPinWithSalt(pin, salt, storedHash) {
+  const clean = String(storedHash || '').trim().toLowerCase();
+  const m = PBKDF2_PIN_HASH_RE.exec(clean);
+  if (m) {
+    const iters = Math.min(500000, Math.max(10000, parseInt(m[1], 10) || 100000));
+    const computed = await hashPinWithSalt(pin, salt, iters);
+    return { ok: safeEqual(computed, clean), needsUpgrade: false };
+  }
+  if (LEGACY_PIN_HASH_RE.test(clean)) {
+    const legacy = await sha256(`${pin}:${salt}`);
+    const ok = safeEqual(legacy, clean);
+    return { ok, needsUpgrade: ok };
+  }
+  return { ok: false, needsUpgrade: false };
 }
 
 // Security: Standard CORS Headers
@@ -110,7 +133,7 @@ function getCorsHeaders(request) {
   return {
     'Access-Control-Allow-Origin': origin,
     'Access-Control-Allow-Methods': 'GET, POST, PUT, DELETE, OPTIONS',
-    'Access-Control-Allow-Headers': 'Content-Type, Authorization, X-Requested-With',
+    'Access-Control-Allow-Headers': 'Content-Type, Authorization, X-Requested-With, X-Device-Secret',
     'Access-Control-Max-Age': '86400',
     'Content-Type': 'application/json'
   };
@@ -507,7 +530,8 @@ export default {
              VALUES (?, ?, ?, '#8B5CF6', 'StreamVault Purple', 0, 1, ?, ?)`
           ).bind(profileId, accountId, displayName.trim() || 'Account Owner', now, now).run();
         } else {
-          // Update password if unverified re-attempt
+          // Revoke any pre-existing sessions and update password on unverified re-signup (#54)
+          await env.DB.prepare(`DELETE FROM sessions WHERE account_id = ?`).bind(accountId).run();
           await env.DB.prepare(
             `UPDATE accounts SET password_hash = ?, updated_at = ? WHERE account_id = ?`
           ).bind(passwordHash, now, accountId).run();
@@ -694,6 +718,15 @@ export default {
         const isValid = await verifyPassword(password, account.password_hash);
         if (!isValid) return errorResponse('Invalid email or password', 401, corsHeaders);
 
+        if (account.is_verified !== 1) {
+          return jsonResponse({
+            success: false,
+            requireVerification: true,
+            email: account.email,
+            error: 'Please verify your email address before signing in.'
+          }, 403, corsHeaders);
+        }
+
         const now = Date.now();
         // Issue 32-byte session token
         const rawToken = generateSessionToken();
@@ -720,9 +753,8 @@ export default {
           token: rawToken,
           accountId: account.account_id,
           email: account.email,
-          isVerified: account.is_verified === 1,
-          pinHash: account.pin_hash || '',
-          pinSalt: account.pin_salt || '',
+          isVerified: true,
+          hasPin: Boolean(account.pin_hash),
           profiles: profiles.results || [],
           playlists: playlists.results || []
         }, 200, corsHeaders);
@@ -759,34 +791,35 @@ export default {
       // PAIRING CODES (TV ↔ Mobile QR Link Flow)
       // ================================================================
 
-      // A. TV Requests Live 6-Digit Pairing Code (e.g. SV-XXXX)
+      // A. TV Requests 8-char Pairing Code (e.g. SV-XXXXXXXX) + Device Secret (#55)
       if (method === 'POST' && pathname === '/api/auth/request-code') {
         const limitedReq = await enforceLimit(env.DB, `ip:reqcode:${clientIp}`, 20, 60,
           'Too many pairing requests. Please wait a minute.', corsHeaders);
         if (limitedReq) return limitedReq;
         const now = Date.now();
-        // Generate random 4-character suffix using non-confusing chars
         const charset = '23456789ABCDEFGHJKLMNPQRSTUVWXYZ';
         let suffix = '';
-        const randBytes = crypto.getRandomValues(new Uint8Array(4));
-        for (let i = 0; i < 4; i++) {
+        const randBytes = crypto.getRandomValues(new Uint8Array(8));
+        for (let i = 0; i < 8; i++) {
           suffix += charset[randBytes[i] % charset.length];
         }
         const code = `SV-${suffix}`;
+        const deviceSecret = generateSessionToken();
+        const deviceSecretHash = await sha256(deviceSecret);
         const expiresAt = now + 10 * 60 * 1000;
 
         await env.DB.prepare(
-          `INSERT INTO pairing_codes (code, status, attempts, created_at, expires_at)
-           VALUES (?, 'pending', 0, ?, ?)`
-        ).bind(code, now, expiresAt).run();
+          `INSERT INTO pairing_codes (code, device_id, status, attempts, created_at, expires_at)
+           VALUES (?, ?, 'pending', 0, ?, ?)`
+        ).bind(code, deviceSecretHash, now, expiresAt).run();
 
         const pairingUrl = `https://${url.host}/link?code=${code}`;
         return jsonResponse({
           success: true,
           code,
+          deviceSecret,
           expiresInSeconds: 600,
-          pairingUrl,
-          qrUrl: `https://api.qrserver.com/v1/create-qr-code/?size=300x300&data=${encodeURIComponent(pairingUrl)}`
+          pairingUrl
         }, 200, corsHeaders);
       }
 
@@ -837,10 +870,11 @@ export default {
         if (limitedPoll) return limitedPoll;
 
         const cleanCode = codeParam.trim().toUpperCase();
+        const secretParam = url.searchParams.get('secret') || request.headers.get('X-Device-Secret') || '';
         const now = Date.now();
 
         const record = await env.DB.prepare(
-          `SELECT status, exchange_token, expires_at FROM pairing_codes WHERE code = ?`
+          `SELECT device_id, status, exchange_token, expires_at FROM pairing_codes WHERE code = ?`
         ).bind(cleanCode).first();
 
         if (!record || now > record.expires_at) {
@@ -850,8 +884,14 @@ export default {
           return jsonResponse({ status: 'expired' }, 200, corsHeaders);
         }
 
+        if (record.device_id) {
+          const presentedHash = secretParam ? await sha256(secretParam) : '';
+          if (!presentedHash || !safeEqual(presentedHash, record.device_id)) {
+            return errorResponse('Invalid device secret', 403, corsHeaders);
+          }
+        }
+
         if (record.status === 'claimed' && record.exchange_token) {
-          // Never return passwords here! Only the single-use exchange token.
           return jsonResponse({
             status: 'paired',
             exchangeToken: record.exchange_token
@@ -863,19 +903,26 @@ export default {
 
       // D. TV Exchanges Token for Permanent Session & Credentials
       if (method === 'POST' && pathname === '/api/auth/pair-exchange') {
-        const { code, exchangeToken } = await request.json().catch(() => ({}));
+        const { code, exchangeToken, deviceSecret } = await request.json().catch(() => ({}));
         if (!code || !exchangeToken) return errorResponse('Code and exchange token required', 400, corsHeaders);
 
         const cleanCode = String(code).trim().toUpperCase();
         const now = Date.now();
 
         const record = await env.DB.prepare(
-          `SELECT account_id, exchange_token, status, expires_at
+          `SELECT account_id, device_id, exchange_token, status, expires_at
            FROM pairing_codes WHERE code = ?`
         ).bind(cleanCode).first();
 
         if (!record || record.status !== 'claimed' || record.exchange_token !== exchangeToken || now > record.expires_at) {
           return errorResponse('Invalid or expired exchange token', 403, corsHeaders);
+        }
+
+        if (record.device_id) {
+          const presentedHash = deviceSecret ? await sha256(String(deviceSecret)) : '';
+          if (!presentedHash || !safeEqual(presentedHash, record.device_id)) {
+            return errorResponse('Invalid device secret', 403, corsHeaders);
+          }
         }
 
         // Invalidate exchange token immediately (single use)
@@ -892,7 +939,7 @@ export default {
            VALUES (?, ?, ?, ?, ?)`
         ).bind(sessionId, record.account_id, tokenHash, sessionExpires, now).run();
 
-        const account = await env.DB.prepare(`SELECT email, pin_hash, pin_salt FROM accounts WHERE account_id = ?`).bind(record.account_id).first();
+        const account = await env.DB.prepare(`SELECT email, pin_hash FROM accounts WHERE account_id = ?`).bind(record.account_id).first();
         const profiles = await env.DB.prepare(`SELECT profile_id, display_name, avatar_color, theme, is_kids, is_primary FROM profiles WHERE account_id = ?`).bind(record.account_id).all();
 
         // Decrypt playlists for the paired TV
@@ -916,8 +963,7 @@ export default {
           token: rawToken,
           accountId: record.account_id,
           email: account ? account.email : '',
-          pinHash: (account && account.pin_hash) || '',
-          pinSalt: (account && account.pin_salt) || '',
+          hasPin: Boolean(account && account.pin_hash),
           profiles: profiles.results || [],
           playlists: decryptedPlaylists
         }, 200, corsHeaders);
@@ -946,6 +992,18 @@ export default {
       //  - First PIN for the account: any signed-in session may store it.
       //  - Changing an existing PIN: caller must prove who they are by sending
       //    `currentPin` (the current 4-digit PIN) or `password` (account password).
+      if (method === 'GET' && pathname === '/api/account/pin-sync') {
+        const row = await env.DB.prepare(
+          `SELECT pin_hash, pin_salt FROM accounts WHERE account_id = ?`
+        ).bind(auth.accountId).first();
+        return jsonResponse({
+          ok: true,
+          hasPin: Boolean(row && row.pin_hash),
+          pinHash: (row && row.pin_hash) || '',
+          pinSalt: (row && row.pin_salt) || ''
+        }, 200, corsHeaders);
+      }
+
       if (method === 'POST' && pathname === '/api/account/pin') {
         const blocked = await enforceLimit(env.DB, `ip:accpin:${clientIp}`, 10, 60,
           'Too many requests. Please wait 1 minute.', corsHeaders);
@@ -974,8 +1032,8 @@ export default {
           if (typeof password === 'string' && password) {
             proven = await verifyPassword(password, row.password_hash);
           } else if (typeof currentPin === 'string' && PIN_RE.test(currentPin.trim()) && row.pin_salt) {
-            const check = await hashPinWithSalt(currentPin.trim(), row.pin_salt);
-            proven = safeEqual(check, row.pin_hash);
+            const verified = await verifyPinWithSalt(currentPin.trim(), row.pin_salt, row.pin_hash);
+            proven = verified.ok;
           } else {
             return jsonResponse({
               success: false,
@@ -1415,6 +1473,42 @@ export default {
       // ENRICHMENTS PACK (R2): signed-in users only. Small manifest + big file with Range (resume) support.
       // ----------------------------------------------------------------
 
+      if (method === 'GET' && pathname === '/api/pack/delta') {
+        const authDelta = await authenticate(request, env);
+        if (!authDelta) return errorResponse('Unauthorized', 401, corsHeaders);
+        const since = Math.max(0, parseInt(url.searchParams.get('since') || '0', 10) || 0);
+        try {
+          const rows = await env.DB.prepare(
+            `SELECT enrichment_key, media_type, tmdb_id, imdb_id, title, year, rating, vote_count,
+                    rating_source, certification, kids_ok, genres_json, plot, cast_json, director,
+                    runtime_mins, poster_path, backdrop_path, updated_at
+             FROM shared_enrichments WHERE updated_at > ? ORDER BY updated_at ASC LIMIT 500`
+          ).bind(since).all();
+          const items = (rows.results || []).map(r => ({
+            enrichmentKey: r.enrichment_key,
+            mediaType: r.media_type,
+            tmdbId: r.tmdb_id,
+            imdbId: r.imdb_id || '',
+            title: r.title || '',
+            year: r.year || 0,
+            rating: r.rating || 0,
+            voteCount: r.vote_count || 0,
+            ratingSource: r.rating_source || 'T',
+            certification: r.certification || '',
+            kidsOk: r.kids_ok || 0,
+            plot: r.plot || '',
+            director: r.director || '',
+            runtimeMins: r.runtime_mins || 0,
+            posterPath: r.poster_path || '',
+            backdropPath: r.backdrop_path || '',
+            updatedAt: r.updated_at || 0
+          }));
+          return jsonResponse({ success: true, items }, 200, corsHeaders);
+        } catch (_) {
+          return jsonResponse({ success: true, items: [] }, 200, corsHeaders);
+        }
+      }
+
       if (method === 'GET' && (pathname === '/api/pack/latest' || pathname === '/api/pack/file')) {
         const auth = await authenticate(request, env);
         if (!auth) return errorResponse('Unauthorized', 401, corsHeaders);
@@ -1682,17 +1776,28 @@ export default {
 
       // Push Profile Data (Watchlist, Resume Progress, Ratings, Searches)
       if (method === 'POST' && pathname === '/api/sync/push') {
-        const { profileId, dataType, items } = await request.json().catch(() => ({}));
+        const rawBody = await request.text().catch(() => '');
+        if (rawBody.length > 256 * 1024) {
+          return errorResponse('Sync payload exceeds 256KB limit', 413, corsHeaders);
+        }
+        let parsedBody = {};
+        try { parsedBody = rawBody ? JSON.parse(rawBody) : {}; } catch (_) {}
+        const { profileId, dataType, items } = parsedBody;
         if (!profileId || !dataType || !Array.isArray(items)) {
           return errorResponse('profileId, dataType, and items array required', 400, corsHeaders);
         }
+        if (items.length > 500) {
+          return errorResponse('Sync batch limited to 500 items per request', 400, corsHeaders);
+        }
         const now = Date.now();
-        // The TV makes its own profile ids; the cloud only knows the ones it was told about. A push for an unknown profile
-        // used to fail on the profile link (HTTP 500) and stay "pending" forever, so the profile is registered first.
         const known = await env.DB.prepare(`SELECT profile_id FROM profiles WHERE profile_id = ? AND account_id = ?`).bind(profileId, auth.accountId).first();
         if (!known) {
           const owned = await env.DB.prepare(`SELECT 1 AS x FROM profiles WHERE profile_id = ?`).bind(profileId).first();
           if (owned) return errorResponse('Profile belongs to another account', 403, corsHeaders);
+          const countRow = await env.DB.prepare(`SELECT COUNT(*) as count FROM profiles WHERE account_id = ?`).bind(auth.accountId).first();
+          if (countRow && countRow.count >= 5) {
+            return errorResponse('Maximum 5 profiles allowed per account', 400, corsHeaders);
+          }
           await env.DB.prepare(
             `INSERT OR IGNORE INTO profiles (profile_id, account_id, display_name, is_kids, is_primary, created_at, updated_at) VALUES (?, ?, 'TV profile', 0, 0, ?, ?)`
           ).bind(profileId, auth.accountId, now, now).run();
@@ -1703,7 +1808,8 @@ export default {
              VALUES (?, ?, ?, ?, ?, ?)
              ON CONFLICT(profile_id, data_type, item_key) DO UPDATE SET
                data_json = excluded.data_json,
-               updated_at = excluded.updated_at`
+               updated_at = excluded.updated_at
+             WHERE excluded.updated_at >= profile_data.updated_at`
           ).bind(profileId, auth.accountId, dataType, it.itemKey || 'list', JSON.stringify(it.data || it), it.updatedAt || now)
         );
 
@@ -1749,6 +1855,18 @@ export default {
       // Safe, unrevealing error message (Fixes S2/Security)
       return errorResponse('An internal server error occurred', 500, corsHeaders);
     }
+  },
+
+  async scheduled(event, env, ctx) {
+    if (!env || !env.DB) return;
+    const now = Date.now();
+    await env.DB.batch([
+      env.DB.prepare(`DELETE FROM sessions WHERE expires_at < ?`).bind(now),
+      env.DB.prepare(`DELETE FROM pairing_codes WHERE expires_at < ?`).bind(now),
+      env.DB.prepare(`DELETE FROM email_codes WHERE expires_at < ? OR is_used = 1`).bind(now),
+      env.DB.prepare(`DELETE FROM rate_limits WHERE reset_at < ?`).bind(now),
+      env.DB.prepare(`DELETE FROM tmdb_cache WHERE expires_at < ?`).bind(now)
+    ]);
   }
 };
 
@@ -1759,7 +1877,7 @@ export default {
 // Accepts only a well-formed TV code (SV-XXXX); anything else is dropped so it can never reach the page.
 function cleanTvCode(raw) {
   const c = String(raw || '').trim().toUpperCase();
-  return /^SV-[23456789A-HJKLMNP-Z]{4}$/.test(c) ? c : '';
+  return /^SV-[23456789A-HJKLMNP-Z]{8}$/.test(c) ? c : '';
 }
 
 function renderWebPairingUi(initialCode = '') {
@@ -1931,8 +2049,8 @@ function renderWebPairingUi(initialCode = '') {
   // ---- Step 1
   function submitCode() {
     var c = $('tvCode').value.trim().toUpperCase();
-    if (/^[23456789A-HJKLMNP-Z]{4}$/.test(c)) c = 'SV-' + c;
-    if (!/^SV-[23456789A-HJKLMNP-Z]{4}$/.test(c)) { fail('errCode', 'Type the code exactly as shown on your TV, like SV-AB12.'); return; }
+    if (/^[23456789A-HJKLMNP-Z]{8}$/.test(c)) c = 'SV-' + c;
+    if (!/^SV-[23456789A-HJKLMNP-Z]{8}$/.test(c)) { fail('errCode', 'Type the code exactly as shown on your TV.'); return; }
     tvCode = c; start();
   }
   $('btnCode').onclick = submitCode;
@@ -1956,12 +2074,12 @@ function renderWebPairingUi(initialCode = '') {
     busy($('btnIn'), true);
     api('/api/auth/login', 'POST', { email: email, password: pass }).then(function (res) {
       busy($('btnIn'), false, 'Sign in & link TV');
-      if (res.status !== 200 || !res.data.token) { fail('errAuth', errText(res)); return; }
-      if (res.data.isVerified === false) {            // never finished email verification: do that first
+      if (res.status === 403 && res.data && res.data.requireVerification) {
         pendingEmail = email; pendingPassword = pass;
         api('/api/auth/resend-code', 'POST', { email: email }).then(function () { gotoVerify(email); });
         return;
       }
+      if (res.status !== 200 || !res.data.token) { fail('errAuth', errText(res)); return; }
       afterSignedIn(res.data.token, res.data.email || email);
     });
   };

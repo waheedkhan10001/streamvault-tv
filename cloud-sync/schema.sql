@@ -141,7 +141,31 @@ CREATE TABLE IF NOT EXISTS pairing_codes (
 );
 CREATE INDEX IF NOT EXISTS idx_pairing_codes_status ON pairing_codes(code, status);
 
--- 10. Rate Limits (Key, count, reset_at)
+-- 10. Shared Pack v2 Enrichments (delta updates without 2GB re-download, #38)
+CREATE TABLE IF NOT EXISTS shared_enrichments (
+  enrichment_key TEXT PRIMARY KEY,
+  media_type TEXT NOT NULL,
+  tmdb_id INTEGER NOT NULL,
+  imdb_id TEXT,
+  title TEXT,
+  year INTEGER,
+  rating REAL DEFAULT 0,
+  vote_count INTEGER DEFAULT 0,
+  rating_source TEXT DEFAULT 'T',
+  certification TEXT,
+  kids_ok INTEGER DEFAULT 0,
+  genres_json TEXT,
+  plot TEXT,
+  cast_json TEXT,
+  director TEXT,
+  runtime_mins INTEGER DEFAULT 0,
+  poster_path TEXT,
+  backdrop_path TEXT,
+  updated_at INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_shared_enrichments_upd ON shared_enrichments(updated_at);
+
+-- 11. Rate Limits (Key, count, reset_at)
 CREATE TABLE IF NOT EXISTS rate_limits (
   key TEXT PRIMARY KEY,
   count INTEGER NOT NULL,

@@ -420,12 +420,9 @@ class MainActivity : Activity() {
                     // otherwise sign-up, login and the pairing code never reach the server.
                     if (isLocalApiRequest(url.scheme, urlStr)) {
                         val path = url.path ?: ""
-                        // Posters come straight out of the content pack file: /api/pack/poster/<offset>_<length>
+                        // Posters come straight out of the content pack file: /api/pack/poster/<ver>/<offset>_<length>
                         if (path.startsWith("/api/pack/poster/")) {
-                            val parts = path.removePrefix("/api/pack/poster/").split("_")
-                            val bytes = if (parts.size == 2) apiRouter.packManager.readPoster(parts[0].toLongOrNull() ?: -1L, parts[1].toIntOrNull() ?: 0) else null
-                            return if (bytes != null) WebResourceResponse("image/jpeg", null, java.io.ByteArrayInputStream(bytes))
-                            else WebResourceResponse("text/plain", "UTF-8", 404, "Not Found", emptyMap(), java.io.ByteArrayInputStream(ByteArray(0)))
+                            return com.streamvault.tv.data.PackPosterResponder.handle(path, apiRouter.packManager)
                         }
                         val query = url.query ?: ""
                         val fullPath = if (query.isNotEmpty()) "$path?$query" else path

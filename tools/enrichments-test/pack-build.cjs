@@ -22,9 +22,10 @@ const KEY = process.env.TMDB_API_KEY || '';
 const LIMIT = parseInt(process.env.LIMIT || '0', 10) || 0;
 const POSTERS = (process.env.POSTERS || 'true') !== 'false';
 const UPLOAD = (process.env.UPLOAD || 'false') === 'true';
+const UPLOAD_ONLY = process.env.UPLOAD_ONLY === 'true';
 const CONC = parseInt(process.env.CONC || '12', 10);
 const OUT = process.env.OUT_DIR || path.join(__dirname, 'out');
-if (!SELFTEST && (!SERVER || !USER || !PASS || !KEY)) { console.log('Missing one of IPTV_SERVER, IPTV_USER, IPTV_PASS, TMDB_API_KEY'); process.exit(1); }
+if (!SELFTEST && !UPLOAD_ONLY && (!SERVER || !USER || !PASS || !KEY)) { console.log('Missing one of IPTV_SERVER, IPTV_USER, IPTV_PASS, TMDB_API_KEY'); process.exit(1); }
 
 const fmt = (n) => Number(n).toLocaleString('en-US');
 const MB = (b) => (b / 1048576).toFixed(1);
@@ -260,20 +261,30 @@ async function loadImdbRatings(wanted) {
 }
 
 // ---------------------------------------------------------------- rules
-const KIDS_US = new Set(['G', 'PG', 'TV-Y', 'TV-Y7', 'TV-G', 'TV-PG', 'U']); // same list as Models.kt ContentCertifications
+// All-ages ONLY, matching Models.kt ContentCertifications.KIDS_CERTIFICATIONS (#38)
+const KIDS_ALL_AGES_US = new Set(['G', 'TV-Y', 'TV-G', 'U']);
 const NO_CERT = new Set(['', 'NR', 'NOT RATED', 'UNRATED', 'UR']);
 function resolveCert(c) {
-  const us = (c.US || '').trim();
-  if (us && !NO_CERT.has(us.toUpperCase())) return { cert: us, country: 'US', kids: KIDS_US.has(us) };
-  const gb = (c.GB || '').trim();
-  if (gb && !NO_CERT.has(gb.toUpperCase())) return { cert: 'UK ' + gb, country: 'GB', kids: ['U', 'PG'].includes(gb) };
-  const de = (c.DE || '').trim().replace(/^FSK[- ]?/i, '');
-  if (de && !NO_CERT.has(de.toUpperCase())) return { cert: 'FSK ' + de, country: 'DE', kids: ['0', '6'].includes(de) };
-  // other countries, only used when US, UK and DE have nothing; Kids accepts the all-ages / "PG-like" classes only
-  const KIDS_OTHER = { IN: ['U'], AU: ['G', 'PG'], CA: ['G', 'PG'], NL: ['AL', '6'] };
-  for (const cc of ['IN', 'AU', 'CA', 'NL']) {
-    const v = (c[cc] || '').trim();
-    if (v && !NO_CERT.has(v.toUpperCase())) return { cert: cc + ' ' + v, country: cc, kids: KIDS_OTHER[cc].includes(v) };
+  const us = (c.US || '').trim().toUpperCase();
+  if (us && !NO_CERT.has(us)) return { cert: us, country: 'US', kids: KIDS_ALL_AGES_US.has(us) };
+  const gb = (c.GB || '').trim().toUpperCase();
+  if (gb && !NO_CERT.has(gb)) {
+    const isAllAges = gb === 'U' || gb === 'UK U';
+    return { cert: isAllAges ? 'U' : ('UK ' + gb), country: 'GB', kids: isAllAges };
+  }
+  const de = (c.DE || '').trim().toUpperCase().replace(/^FSK[- ]?/i, '');
+  if (de && !NO_CERT.has(de)) {
+    const isAllAges = de === '0';
+    return { cert: 'FSK ' + de, country: 'DE', kids: isAllAges };
+  }
+  const KIDS_OTHER_ALL_AGES = { IN: ['U'], AU: ['G'], CA: ['G', 'C'], NL: ['AL'], FR: ['U', 'TP'], BR: ['L'], IE: ['G'], NZ: ['G'], JP: ['G'], SG: ['G'] };
+  for (const cc of ['IN', 'AU', 'CA', 'NL', 'FR', 'BR', 'IE', 'NZ', 'JP', 'SG']) {
+    const v = (c[cc] || '').trim().toUpperCase();
+    if (v && !NO_CERT.has(v)) {
+      const ok = KIDS_OTHER_ALL_AGES[cc].includes(v);
+      const norm = ok && (cc === 'IN' || cc === 'AU' || cc === 'CA' || cc === 'NL') ? `${cc} ${v}` : (ok && cc === 'FR' ? 'U' : (ok ? 'G' : `${cc} ${v}`));
+      return { cert: norm, country: cc, kids: ok };
+    }
   }
   return { cert: '', country: '', kids: false };
 }
@@ -298,7 +309,7 @@ CREATE TABLE titles (
   cert_other TEXT, collection TEXT, countries TEXT, spoken_languages TEXT, keywords TEXT, seasons INTEGER, episodes INTEGER, status TEXT,
   poster_path TEXT, backdrop_path TEXT, poster_off INTEGER, poster_len INTEGER
 );
-CREATE UNIQUE INDEX idx_titles_tmdb ON titles(type, tmdb_id) WHERE tmdb_id > 0;
+CREATE INDEX idx_titles_tmdb ON titles(type, tmdb_id);
 CREATE TABLE aliases (norm TEXT NOT NULL, year INTEGER NOT NULL, pid INTEGER NOT NULL);
 CREATE INDEX idx_aliases ON aliases(norm, year);
 `;
@@ -308,7 +319,14 @@ async function fetchPoster(url) {
   for (let a = 0; a < 4; a++) {
     try {
       const r = await fetch(url, { signal: AbortSignal.timeout(30000) });
-      if (r.status === 200) { const b = Buffer.from(await r.arrayBuffer()); if (b.length > 200 && b[0] === 0xff && b[1] === 0xd8) return b; await sleep(800 * (a + 1)); continue; } // must really be a JPEG
+      if (r.status === 200) {
+        const b = Buffer.from(await r.arrayBuffer());
+        const isJpeg = b.length > 200 && b[0] === 0xff && b[1] === 0xd8;
+        const isWebp = b.length > 200 && b.subarray(0, 4).toString('ascii') === 'RIFF' && b.subarray(8, 12).toString('ascii') === 'WEBP';
+        if (isJpeg || isWebp) return b;
+        await sleep(800 * (a + 1));
+        continue;
+      }
       if (r.status === 404) return null;
       await sleep(800 * (a + 1));
     } catch (e) { await sleep(800 * (a + 1)); }
@@ -351,6 +369,18 @@ function selftestItems() { // fake data so the file format and the database can 
 
 (async () => {
   fs.mkdirSync(OUT, { recursive: true });
+  if (UPLOAD_ONLY) {
+    const manifest = JSON.parse(fs.readFileSync(path.join(OUT, 'manifest.json'), 'utf8'));
+    const packPath = path.join(OUT, 'streamvault-pack.svpack');
+    const prefix = manifest.key.startsWith('test/') ? 'test/' : 'packs/';
+    const { S3Client } = require('@aws-sdk/client-s3');
+    const { Upload } = require('@aws-sdk/lib-storage');
+    const s3 = new S3Client({ region: 'auto', endpoint: 'https://' + process.env.R2_ACCOUNT_ID + '.r2.cloudflarestorage.com', credentials: { accessKeyId: process.env.R2_ACCESS_KEY_ID, secretAccessKey: process.env.R2_SECRET_ACCESS_KEY } });
+    await new Upload({ client: s3, params: { Bucket: 'streamvault-enrichments', Key: manifest.key, Body: fs.createReadStream(packPath), ContentType: 'application/octet-stream' }, queueSize: 4, partSize: 32 * 1024 * 1024 }).done();
+    await new Upload({ client: s3, params: { Bucket: 'streamvault-enrichments', Key: prefix + 'latest.json', Body: JSON.stringify(manifest), ContentType: 'application/json' } }).done();
+    log('Uploaded verified pack to R2 bucket streamvault-enrichments as ' + manifest.key);
+    return;
+  }
   const loaded = SELFTEST ? selftestItems() : await loadItems();
   let items = loaded.items;
   const totalUnique = items.length;
@@ -400,7 +430,7 @@ function selftestItems() { // fake data so the file format and the database can 
   const needPoster = rows.filter((r) => r.rec && (r.rec.p || r.rec.posterUrl));
   if (POSTERS) {
     await pool(needPoster, CONC, async (r) => {
-      const url = r.rec.p ? 'https://image.tmdb.org/t/p/w342' + r.rec.p : r.rec.posterUrl;
+      const url = r.rec.p ? 'https://image.tmdb.org/t/p/w185' + r.rec.p : r.rec.posterUrl;
       const buf = SELFTEST ? Buffer.concat([Buffer.from([0xff, 0xd8, 0xff]), Buffer.alloc(500 + (r.pid % 50) * 20, r.pid % 250), Buffer.from([0xff, 0xd9])]) : await fetchPoster(url);
       if (buf === 'fail') { pFail++; return; }
       if (!buf) { pMissing++; return; }
@@ -450,7 +480,7 @@ function selftestItems() { // fake data so the file format and the database can 
   }
   db.exec('COMMIT');
   const metaIns = db.prepare('INSERT INTO meta VALUES (?,?)');
-  for (const [k, v] of Object.entries({ version: VERSION, built_at: new Date().toISOString(), titles: rows.length, schema: 1, rating_rule: 'IMDb>=10 votes else TMDB>=5 votes', poster_size: 'w342' })) metaIns.run(k, String(v));
+  for (const [k, v] of Object.entries({ version: VERSION, built_at: new Date().toISOString(), titles: rows.length, schema: 1, rating_rule: 'IMDb>=10 votes else TMDB>=5 votes', poster_size: 'w185' })) metaIns.run(k, String(v));
   db.exec('VACUUM');
   db.close();
 

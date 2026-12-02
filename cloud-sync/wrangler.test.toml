@@ -23,3 +23,6 @@ database_id = "REPLACE_WITH_TEST_D1_ID"
 [[r2_buckets]]
 binding = "PACKS"
 bucket_name = "streamvault-packs-test"
+
+[triggers]
+crons = ["0 3 * * *"]

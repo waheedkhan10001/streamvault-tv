@@ -36,6 +36,22 @@ function createMockD1() {
                 const key = args[0];
                 return tables.rate_limits.find(r => r.key === key) || null;
               }
+              if (normalized.startsWith('INSERT INTO rate_limits')) {
+                const [key, resetAt, nowTs] = args;
+                const existing = tables.rate_limits.find(r => r.key === key);
+                if (!existing) {
+                  const rec = { key, count: 1, reset_at: resetAt };
+                  tables.rate_limits.push(rec);
+                  return { count: 1 };
+                }
+                if (existing.reset_at <= (nowTs || Date.now())) {
+                  existing.count = 1;
+                  existing.reset_at = resetAt;
+                } else {
+                  existing.count++;
+                }
+                return { count: existing.count };
+              }
               if (normalized.includes('FROM sessions s') && normalized.includes('token_hash =')) {
                 const tokenHash = args[0];
                 const s = tables.sessions.find(x => x.token_hash === tokenHash);

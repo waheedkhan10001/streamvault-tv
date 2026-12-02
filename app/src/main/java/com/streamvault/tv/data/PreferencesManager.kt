@@ -272,12 +272,11 @@ class PreferencesManager(context: Context) {
         return salt
     }
 
-    private fun hashPin(pin: String): String {
-        val salt = getPinSalt()
-        val md = java.security.MessageDigest.getInstance("SHA-256")
-        val bytes = md.digest("$pin:$salt".toByteArray(Charsets.UTF_8))
-        return bytes.joinToString("") { "%02x".format(it) }
-    }
+    private fun hashPin(pin: String): String =
+        PinCrypto.hashPinPbkdf2(pin, getPinSalt())
+
+    private fun currentElapsedMs(): Long =
+        runCatching { android.os.SystemClock.elapsedRealtime() }.getOrDefault(System.currentTimeMillis())
 
     fun hasCustomParentalPin(): Boolean {
         val hash = prefs.getString("parental_pin_hash", null)
@@ -288,28 +287,51 @@ class PreferencesManager(context: Context) {
 
     fun getPinHash(): String? = prefs.getString("parental_pin_hash", null)
 
-    fun getPinLockoutUntil(): Long = prefs.getLong("pin_lockout_until", 0L)
+    fun isPinLockedOut(): Boolean {
+        val monoNow = currentElapsedMs()
+        val monoRef = prefs.getLong("pin_lockout_mono_ref", -1L)
+        val monoUntil = prefs.getLong("pin_lockout_mono_until", 0L)
+        if (monoUntil > 0L && monoRef >= 0L && monoNow >= monoRef) {
+            return monoNow < monoUntil
+        }
+        return System.currentTimeMillis() < prefs.getLong("pin_lockout_until", 0L)
+    }
+
+    fun getPinLockoutUntil(): Long {
+        if (!isPinLockedOut()) return 0L
+        val wallUntil = prefs.getLong("pin_lockout_until", 0L)
+        return if (wallUntil > System.currentTimeMillis()) wallUntil else (System.currentTimeMillis() + 60_000L)
+    }
 
     fun verifyParentalPin(inputPin: String): Boolean {
-        val failedAttempts = prefs.getInt("pin_failed_attempts", 0)
-        val lockoutUntil = prefs.getLong("pin_lockout_until", 0L)
-        val now = System.currentTimeMillis()
-        if (now < lockoutUntil) return false
+        if (isPinLockedOut()) return false
 
         val storedHash = prefs.getString("parental_pin_hash", null)
-        if (storedHash.isNullOrBlank()) {
-            return false
-        }
-        val inputHash = hashPin(inputPin.trim())
+        if (storedHash.isNullOrBlank()) return false
 
-        if (inputHash == storedHash) {
-            prefs.edit().putInt("pin_failed_attempts", 0).putLong("pin_lockout_until", 0L).apply()
+        val trimmed = inputPin.trim()
+        val salt = getPinSalt()
+        val (matched, needsUpgrade) = PinCrypto.verifyPin(trimmed, salt, storedHash)
+
+        if (matched) {
+            val editor = prefs.edit()
+                .putInt("pin_failed_attempts", 0)
+                .putLong("pin_lockout_until", 0L)
+                .putLong("pin_lockout_mono_until", 0L)
+                .putLong("pin_lockout_mono_ref", -1L)
+            if (needsUpgrade) {
+                editor.putString("parental_pin_hash", PinCrypto.hashPinPbkdf2(trimmed, salt))
+            }
+            editor.commit()
             return true
         } else {
-            val newAttempts = failedAttempts + 1
-            val editor = prefs.edit().putInt("pin_failed_attempts", newAttempts)
-            if (newAttempts >= 5) {
-                editor.putLong("pin_lockout_until", now + 60_000L) // 60s cooldown
+            val failedAttempts = prefs.getInt("pin_failed_attempts", 0) + 1
+            val editor = prefs.edit().putInt("pin_failed_attempts", failedAttempts)
+            if (failedAttempts >= 5) {
+                val monoNow = currentElapsedMs()
+                editor.putLong("pin_lockout_mono_ref", monoNow)
+                    .putLong("pin_lockout_mono_until", monoNow + 60_000L)
+                    .putLong("pin_lockout_until", System.currentTimeMillis() + 60_000L)
             }
             editor.apply()
             return false
@@ -317,38 +339,46 @@ class PreferencesManager(context: Context) {
     }
 
     fun setParentalPin(currentPin: String?, newPin: String): Boolean {
-        if (newPin.trim().length != 4) return false
+        val clean = newPin.trim()
+        if (clean.length != 4 || !clean.all { it.isDigit() }) return false
         if (hasCustomParentalPin()) {
             if (currentPin == null || !verifyParentalPin(currentPin)) return false
         }
-        val newHash = hashPin(newPin.trim())
+        val newHash = hashPin(clean)
         return prefs.edit()
             .putString("parental_pin_hash", newHash)
             .putInt("pin_failed_attempts", 0)
             .putLong("pin_lockout_until", 0L)
+            .putLong("pin_lockout_mono_until", 0L)
+            .putLong("pin_lockout_mono_ref", -1L)
             .commit()
     }
 
     fun restorePinHash(hash: String?, salt: String? = null): Boolean {
-        if (hash.isNullOrBlank() || hasCustomParentalPin()) return false
-        val editor = prefs.edit().putString("parental_pin_hash", hash)
+        if (hash.isNullOrBlank() || hasCustomParentalPin() || !PinCrypto.isValidPinHash(hash)) return false
+        val editor = prefs.edit().putString("parental_pin_hash", hash.trim().lowercase())
         if (!salt.isNullOrBlank()) {
-            editor.putString("parental_pin_salt", salt)
+            editor.putString("parental_pin_salt", salt.trim())
         }
         editor.putInt("pin_failed_attempts", 0)
             .putLong("pin_lockout_until", 0L)
+            .putLong("pin_lockout_mono_until", 0L)
+            .putLong("pin_lockout_mono_ref", -1L)
             .commit()
         return true
     }
 
     fun resetParentalPinWithAuth(newPin: String): Boolean {
-        if (newPin.trim().length != 4) return false
-        val newHash = hashPin(newPin.trim())
+        val clean = newPin.trim()
+        if (clean.length != 4 || !clean.all { it.isDigit() }) return false
+        val newHash = hashPin(clean)
         prefs.edit()
             .putString("parental_pin_hash", newHash)
             .putInt("pin_failed_attempts", 0)
             .putLong("pin_lockout_until", 0L)
-            .apply()
+            .putLong("pin_lockout_mono_until", 0L)
+            .putLong("pin_lockout_mono_ref", -1L)
+            .commit()
         return true
     }
 

@@ -90,7 +90,7 @@ async function newTv(browser) {
     localStorage.clear();
   });
   await page.goto(UI_PATH, { waitUntil: 'networkidle0' });
-  await page.waitForFunction(() => /^SV-[A-Z0-9]{4}$/.test(document.getElementById('welcomeCodeDisplay')?.innerText || ''), { timeout: 10000 });
+  await page.waitForFunction(() => /^SV-[23456789A-HJKLMNP-Z]{8}$/.test(document.getElementById('welcomeCodeDisplay')?.innerText || ''), { timeout: 10000 });
   return page;
 }
 const tvCode = page => page.evaluate(() => document.getElementById('welcomeCodeDisplay').innerText);

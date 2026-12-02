@@ -37,10 +37,15 @@ class PackApplier(private val db: StreamVaultDatabase, private val packDbFile: F
         fun listToApp(s: String?): String =
             (s ?: "").split(",").map { it.trim() }.filter { it.isNotEmpty() }.joinToString("|")
 
-        fun posterUrl(off: Long, len: Int): String = "file:///api/pack/poster/${off}_$len"
+        fun posterUrl(off: Long, len: Int, version: String = "v1"): String {
+            val cleanVer = version.replace(Regex("""[^A-Za-z0-9._-]"""), "").ifBlank { "v1" }
+            return "file:///api/pack/poster/$cleanVer/${off}_$len"
+        }
         fun backdropUrl(path: String?): String =
-            if (!path.isNullOrBlank() && path.startsWith("/")) "https://image.tmdb.org/t/p/w1280$path" else ""
+            if (!path.isNullOrBlank() && path.startsWith("/")) "https://image.tmdb.org/t/p/w780$path" else ""
     }
+
+    @Volatile private var packVersion: String = "v1"
 
     /** Applies the pack to every catalog title that has not been looked up yet. Blocking: run on a background thread. */
     fun applyAll(isActive: () -> Boolean = { true }, shouldPause: () -> Boolean = { false }, onProgress: (Int) -> Unit = {}): Result {
@@ -50,6 +55,11 @@ class PackApplier(private val db: StreamVaultDatabase, private val packDbFile: F
         try {
             // Lookups by TMDB id used to scan the whole pack table for every title: an index makes each one instant
             val t0 = System.currentTimeMillis()
+            packVersion = runCatching {
+                pack.rawQuery("SELECT v FROM meta WHERE k = 'version' LIMIT 1", null).use {
+                    if (it.moveToFirst()) it.getString(0) ?: "v1" else "v1"
+                }
+            }.getOrDefault("v1")
             // The pack's own index only covers tmdb_id > 0, and SQLite cannot use such an index when the id is a bound value:
             // every lookup then read the whole table (about 100 ms per title on the TV). A plain index under a NEW name fixes that.
             runCatching { pack.execSQL("CREATE INDEX IF NOT EXISTS idx_titles_lookup ON titles(type, tmdb_id)") }
@@ -148,7 +158,7 @@ class PackApplier(private val db: StreamVaultDatabase, private val packDbFile: F
                 put("sort_score", c.getDouble(11))            // weighted score used for "Highest Rated"
                 put("certification", (c.getString(12) ?: "").trim().uppercase(Locale.ROOT))
                 put("kids_ok", c.getInt(13))
-                if (!c.isNull(16) && !c.isNull(17) && c.getInt(17) > 0) put("poster_url", posterUrl(c.getLong(16), c.getInt(17)))
+                if (!c.isNull(16) && !c.isNull(17) && c.getInt(17) > 0) put("poster_url", posterUrl(c.getLong(16), c.getInt(17), packVersion))
                 val bd = backdropUrl(c.getString(15))
                 if (bd.isNotBlank()) put("backdrop_url", bd)
                 put("is_enriched", 1)

@@ -617,6 +617,31 @@ class RobolectricSecurityAndContentTest {
         router.shutdown()
     }
 
+    @Test
+    fun testPbkdf2PinUpgradeAndZeroHashLeakToUi() {
+        val router = makeRouter()
+        val auth = "Bearer tok_test"
+
+        // Simulate legacy SHA-256 hash stored on disk
+        val salt = prefs.getPinSalt()
+        val legacyHash = com.streamvault.tv.data.PinCrypto.hashPinLegacySha256("1234", salt)
+        assertTrue(prefs.restorePinHash(legacyHash, salt))
+        assertEquals(legacyHash, prefs.getPinHash())
+
+        // Verify once -> succeeds AND transparently upgrades hash to PBKDF2
+        assertTrue(prefs.verifyParentalPin("1234"))
+        val upgraded = prefs.getPinHash()!!
+        assertTrue("Hash must upgrade to pbkdf2:v1", upgraded.startsWith("pbkdf2:v1:100000:"))
+        assertTrue(prefs.verifyParentalPin("1234"))
+
+        // /api/parental-pin status/set_pin must never return pinHash or pinSalt to WebView
+        val st = JSONObject(router.handle("POST", "/api/parental-pin", """{"action":"status"}""", auth))
+        assertTrue(st.optBoolean("hasCustomPin", false))
+        assertFalse("UI must never receive pinHash", st.has("pinHash"))
+        assertFalse("UI must never receive pinSalt", st.has("pinSalt"))
+        router.shutdown()
+    }
+
     // =========================================================================
     // Helper Methods
     // =========================================================================

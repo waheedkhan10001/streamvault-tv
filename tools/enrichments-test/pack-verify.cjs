@@ -33,8 +33,9 @@ const ok = (c, m) => { L.push((c ? 'OK   ' : 'FAIL ') + m); if (!c) bad++; };
   let badP = 0, okP = 0; const badEx = [];
   const step = Math.max(1, Math.floor(withPoster.length / 400));
   for (let i = 0; i < withPoster.length; i += step) {
-    const r = withPoster[i]; const b = PF.readSlice(pack, h.postersOffset + r.poster_off, Math.min(r.poster_len, 4));
-    if (b[0] === 0xff && b[1] === 0xd8) okP++; else { badP++; if (badEx.length < 5) badEx.push('pid ' + r.pid + ' starts with bytes ' + b.toString('hex')); }
+    const r = withPoster[i]; const b = PF.readSlice(pack, h.postersOffset + r.poster_off, Math.min(r.poster_len, 12));
+    const okMagic = (b[0] === 0xff && b[1] === 0xd8) || (b.subarray(0, 4).toString('ascii') === 'RIFF' && b.subarray(8, 12).toString('ascii') === 'WEBP');
+    if (okMagic) okP++; else { badP++; if (badEx.length < 5) badEx.push('pid ' + r.pid + ' starts with bytes ' + b.subarray(0, 4).toString('hex')); }
   }
   ok(badP === 0, 'posters: ' + okP + ' of ' + (okP + badP) + ' sampled start with a JPEG marker' + (badP ? ' — NOT JPEG: ' + badEx.join('; ') : '') + ' (' + withPoster.length + ' stored)');
   ok(r_end(withPoster), 'every poster lies inside the posters section');

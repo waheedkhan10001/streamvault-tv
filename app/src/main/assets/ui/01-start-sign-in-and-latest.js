@@ -374,6 +374,7 @@ let tvPairingPollInterval = null;
 
 let welcomeCodeRetryTimer = null;
 let welcomeCodeLoading = false;
+let tvPairingDeviceSecret = '';
 
 async function loadWelcomePairingCode() {
   if (welcomeCodeLoading) return;
@@ -386,9 +387,11 @@ async function loadWelcomePairingCode() {
     const data = res && res.ok ? await res.json() : null;
     const code = data && data.success !== false && data.code ? String(data.code) : '';
     if (code) {
+      tvPairingDeviceSecret = data.deviceSecret ? String(data.deviceSecret) : '';
       if (codeDisplay) codeDisplay.innerText = code;
       if (qrImg) {
-        qrImg.src = svQrDataUrl('https://streamvault-sync.streamvault-app.workers.dev/link?code=' + code);
+        const pairUrl = data.pairingUrl ? String(data.pairingUrl) : (CLOUD_SYNC_BASE + '/link?code=' + code);
+        qrImg.src = svQrDataUrl(pairUrl);
         qrImg.style.visibility = 'visible';
       }
       startTvPairingPolling(code);
@@ -458,7 +461,8 @@ function startTvPairingPolling(code) {
     if (busy) return;
     busy = true;
     try {
-      const res = await fetch('/api/auth/poll-code?code=' + encodeURIComponent(code)).catch(() => null);
+      const secParam = tvPairingDeviceSecret ? ('&secret=' + encodeURIComponent(tvPairingDeviceSecret)) : '';
+      const res = await fetch('/api/auth/poll-code?code=' + encodeURIComponent(code) + secParam).catch(() => null);
       if (!res || !res.ok) return;
       const data = await res.json();
       if (data.status === 'expired') { refreshWelcomePairingCode(); return; }
@@ -466,10 +470,12 @@ function startTvPairingPolling(code) {
         stopTvPairingPolling();
         let exData = null;
         try {
+          const exBody = { code, exchangeToken: data.exchangeToken };
+          if (tvPairingDeviceSecret) exBody.deviceSecret = tvPairingDeviceSecret;
           const exRes = await fetch('/api/auth/pair-exchange', {
             method: 'POST',
             headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({ code, exchangeToken: data.exchangeToken })
+            body: JSON.stringify(exBody)
           });
           exData = exRes && exRes.ok ? await exRes.json() : null;
         } catch (_) {}
@@ -486,11 +492,11 @@ function startTvPairingPolling(code) {
 // so pass { currentPin } for a change; leave it empty for the very first PIN.
 function syncPinToCloud(nativeResult, proof) {
   const token = getStoredAuthToken();
-  if (!token || !nativeResult || !nativeResult.pinHash || !nativeResult.pinSalt) return;
-  fetch(CLOUD_SYNC_BASE + '/api/account/pin', {
+  if (!token || !nativeResult || !nativeResult.success) return;
+  fetch('/api/parental-pin', {
     method: 'POST',
-    headers: { 'Content-Type': 'application/json', 'Authorization': 'Bearer ' + token },
-    body: JSON.stringify(Object.assign({ pinHash: nativeResult.pinHash, pinSalt: nativeResult.pinSalt }, proof || {}))
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(Object.assign({ action: 'sync_cloud' }, proof || {}))
   }).catch(() => {});
 }
 
@@ -504,17 +510,20 @@ async function handleSuccessfulAuth(data) {
   };
   localStorage.setItem('streamvault_account', JSON.stringify(accountObj));
 
-  if (data.pinHash) {
+  await syncSessionToNative(data.token);
+
+  if (data.hasPin || data.pinHash) {
     try {
+      const restoreBody = data.pinHash
+        ? { action: 'restore', pinHash: data.pinHash, pinSalt: data.pinSalt || '' }
+        : { action: 'restore_from_cloud' };
       await fetch('/api/parental-pin', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ action: 'restore', pinHash: data.pinHash, pinSalt: data.pinSalt || '' })
+        body: JSON.stringify(restoreBody)
       }).catch(() => {});
     } catch (_) {}
   }
-
-  await syncSessionToNative(data.token);
   closeCloudAuthModal();
   hideWelcomeScreen();
   showToast('✓ Welcome back! Cloud sync active.');

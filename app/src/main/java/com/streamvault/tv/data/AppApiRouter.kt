@@ -1067,9 +1067,7 @@ class AppApiRouter(
                     put("showExtras", prefs.isExtrasUnlocked())
                     put("hasCustomPin", prefs.hasCustomParentalPin())
                     put("hasPin", prefs.hasCustomParentalPin())
-                    put("isLockedOut", System.currentTimeMillis() < prefs.getPinLockoutUntil())
-                    put("pinHash", prefs.getPinHash() ?: "")
-                    put("pinSalt", if (prefs.hasCustomParentalPin()) prefs.getPinSalt() else "")
+                    put("isLockedOut", prefs.isPinLockedOut())
                 }.toString()
             }
             "lock" -> {
@@ -1094,7 +1092,7 @@ class AppApiRouter(
                 if (!prefs.hasCustomParentalPin()) {
                     return """{"success":false,"requireSetPin":true,"error":"Master PIN must be set before accessing 18+ Vault"}"""
                 }
-                if (System.currentTimeMillis() < prefs.getPinLockoutUntil()) {
+                if (prefs.isPinLockedOut()) {
                     return """{"success":false,"isLockedOut":true,"error":"Too many failed attempts. Try again later."}"""
                 }
                 val ok = prefs.verifyParentalPin(pin)
@@ -1108,7 +1106,7 @@ class AppApiRouter(
                         put("showExtras", prefs.isExtrasUnlocked())
                     }.toString()
                 } else {
-                    val lockedOut = System.currentTimeMillis() < prefs.getPinLockoutUntil()
+                    val lockedOut = prefs.isPinLockedOut()
                     val err = if (lockedOut) "Too many failed attempts. Locked for 60 seconds." else "Incorrect Master PIN"
                     JSONObject().apply {
                         put("success", false)
@@ -1121,14 +1119,14 @@ class AppApiRouter(
                 if (!prefs.hasCustomParentalPin()) {
                     return """{"success":false,"requireSetPin":true,"error":"Master PIN must be set first"}"""
                 }
-                if (System.currentTimeMillis() < prefs.getPinLockoutUntil()) {
+                if (prefs.isPinLockedOut()) {
                     return """{"success":false,"isLockedOut":true,"error":"Too many failed attempts. Try again later."}"""
                 }
                 val ok = prefs.verifyParentalPin(pin)
                 if (ok) {
                     """{"success":true,"ok":true}"""
                 } else {
-                    val lockedOut = System.currentTimeMillis() < prefs.getPinLockoutUntil()
+                    val lockedOut = prefs.isPinLockedOut()
                     val err = if (lockedOut) "Too many failed attempts. Locked for 60 seconds." else "Incorrect Master PIN"
                     JSONObject().apply {
                         put("success", false)
@@ -1144,9 +1142,8 @@ class AppApiRouter(
                     JSONObject().apply {
                         put("success", true)
                         put("message", "PIN updated")
-                        put("pinHash", prefs.getPinHash() ?: "")
-                        put("pinSalt", prefs.getPinSalt())
                         put("hasCustomPin", true)
+                        put("hasPin", true)
                     }.toString()
                 } else {
                     val err = if (prefs.hasCustomParentalPin()) "Current PIN incorrect or new PIN invalid" else "New PIN must be exactly 4 digits"
@@ -1162,8 +1159,8 @@ class AppApiRouter(
                     JSONObject().apply {
                         put("success", true)
                         put("message", msg)
-                        put("pinHash", prefs.getPinHash() ?: "")
-                        put("pinSalt", prefs.getPinSalt())
+                        put("hasCustomPin", true)
+                        put("hasPin", true)
                     }.toString()
                 } else {
                     JSONObject().apply {
@@ -1180,6 +1177,17 @@ class AppApiRouter(
                 val pinSalt = obj.optString("pinSalt")
                 val restored = if (pinHash.isNotBlank()) prefs.restorePinHash(pinHash, pinSalt) else false
                 if (restored) """{"success":true}""" else """{"success":false,"error":"Missing PIN hash"}"""
+            }
+            "sync_cloud" -> {
+                val pushed = pushPinToWorker(currentPin = obj.optString("currentPin", ""), accountPassword = password)
+                JSONObject().apply { put("success", pushed) }.toString()
+            }
+            "restore_from_cloud" -> {
+                if (prefs.hasCustomParentalPin()) {
+                    return """{"success":false,"error":"PIN already configured"}"""
+                }
+                val restored = pullPinFromWorker()
+                JSONObject().apply { put("success", restored) }.toString()
             }
             "signout" -> {
                 prefs.clearAuthSession()
@@ -1205,10 +1213,13 @@ class AppApiRouter(
             conn.readTimeout = 8000
             conn.doOutput = true
 
+            val salt = prefs.getPinSalt()
+            val newHash = PinCrypto.hashPinPbkdf2(newPin.trim(), salt)
             val payload = JSONObject().apply {
                 if (accountPassword.isNotBlank()) put("password", accountPassword)
                 if (code.isNotBlank()) put("code", code)
-                put("newPin", newPin)
+                put("newPinHash", newHash)
+                put("newPinSalt", salt)
             }
 
             conn.outputStream.use { it.write(payload.toString().toByteArray(Charsets.UTF_8)) }
@@ -1387,6 +1398,53 @@ class AppApiRouter(
             put("activeProfileId", prof.id)
             put("profile", prof.toJson())
         }.toString()
+    }
+
+    private fun pushPinToWorker(currentPin: String = "", accountPassword: String = ""): Boolean {
+        val token = prefs.getAuthToken()?.takeIf { it.isNotBlank() } ?: return false
+        val hash = prefs.getPinHash()?.takeIf { it.isNotBlank() } ?: return false
+        val salt = prefs.getPinSalt()
+        return runCatching {
+            val url = java.net.URL("${prefs.getCloudSyncBaseUrl()}/api/account/pin")
+            val conn = url.openConnection() as java.net.HttpURLConnection
+            conn.requestMethod = "POST"
+            conn.setRequestProperty("Content-Type", "application/json")
+            conn.setRequestProperty("Authorization", "Bearer $token")
+            conn.connectTimeout = 8000
+            conn.readTimeout = 8000
+            conn.doOutput = true
+            val payload = JSONObject().apply {
+                put("pinHash", hash)
+                put("pinSalt", salt)
+                if (currentPin.isNotBlank()) put("currentPin", currentPin)
+                if (accountPassword.isNotBlank()) put("password", accountPassword)
+            }
+            conn.outputStream.use { it.write(payload.toString().toByteArray(Charsets.UTF_8)) }
+            val code = conn.responseCode
+            conn.disconnect()
+            code in 200..299
+        }.getOrDefault(false)
+    }
+
+    private fun pullPinFromWorker(): Boolean {
+        if (prefs.hasCustomParentalPin()) return false
+        val token = prefs.getAuthToken()?.takeIf { it.isNotBlank() } ?: return false
+        return runCatching {
+            val url = java.net.URL("${prefs.getCloudSyncBaseUrl()}/api/account/pin-sync")
+            val conn = url.openConnection() as java.net.HttpURLConnection
+            conn.requestMethod = "GET"
+            conn.setRequestProperty("Authorization", "Bearer $token")
+            conn.connectTimeout = 8000
+            conn.readTimeout = 8000
+            val code = conn.responseCode
+            val body = if (code in 200..299) conn.inputStream.bufferedReader().use { it.readText() } else ""
+            conn.disconnect()
+            if (code !in 200..299 || body.isBlank()) return@runCatching false
+            val o = JSONObject(body)
+            val hash = o.optString("pinHash")
+            val salt = o.optString("pinSalt")
+            if (hash.isNotBlank()) prefs.restorePinHash(hash, salt) else false
+        }.getOrDefault(false)
     }
 
     private fun handleVerifyCredentials(bodyStr: String): String {
