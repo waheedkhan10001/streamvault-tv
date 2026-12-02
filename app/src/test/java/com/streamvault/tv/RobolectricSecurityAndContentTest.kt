@@ -476,23 +476,24 @@ class RobolectricSecurityAndContentTest {
         )
         val router = makeRouter()
 
-        val wlTrue = JSONObject(router.handle("POST", "/api/watchlist/toggle", """{"dedupKey":"sync_mov","inWatchlist":true}"""))
+        val auth = "Bearer tok_test"
+        val wlTrue = JSONObject(router.handle("POST", "/api/watchlist/toggle", """{"dedupKey":"sync_mov","inWatchlist":true}""", auth))
         assertTrue(wlTrue.optBoolean("inWatchlist", false))
-        val wlStillTrue = JSONObject(router.handle("POST", "/api/watchlist/toggle", """{"dedupKey":"sync_mov","inWatchlist":true}"""))
+        val wlStillTrue = JSONObject(router.handle("POST", "/api/watchlist/toggle", """{"dedupKey":"sync_mov","inWatchlist":true}""", auth))
         assertTrue(wlStillTrue.optBoolean("inWatchlist", false))
 
-        JSONObject(router.handle("POST", "/api/progress", """{"dedupKey":"sync_mov","positionMs":0,"durationMs":600000,"isWatched":true}"""))
-        assertTrue(db.getItemByDedupKey("sync_mov", router.handle("GET", "/api/profiles", "").let { JSONObject(it).getString("activeProfileId") })!!.isWatched)
-        JSONObject(router.handle("POST", "/api/progress", """{"dedupKey":"sync_mov","positionMs":5000,"durationMs":600000,"isWatched":false}"""))
-        val pId = JSONObject(router.handle("GET", "/api/profiles", "")).getString("activeProfileId")
+        val pId = JSONObject(router.handle("GET", "/api/profiles", "", auth)).getString("activeProfileId")
+        JSONObject(router.handle("POST", "/api/progress", """{"dedupKey":"sync_mov","positionMs":0,"durationMs":600000,"isWatched":true}""", auth))
+        assertTrue(db.getItemByDedupKey("sync_mov", pId)!!.isWatched)
+        JSONObject(router.handle("POST", "/api/progress", """{"dedupKey":"sync_mov","positionMs":5000,"durationMs":600000,"isWatched":false}""", auth))
         assertFalse(db.getItemByDedupKey("sync_mov", pId)!!.isWatched)
 
-        JSONObject(router.handle("POST", "/api/rate", """{"dedupKey":"sync_mov","rating":5}"""))
+        JSONObject(router.handle("POST", "/api/rate", """{"dedupKey":"sync_mov","rating":5}""", auth))
         assertEquals(5.0, db.getItemByDedupKey("sync_mov", pId)!!.userRating, 0.01)
-        JSONObject(router.handle("POST", "/api/rate", """{"dedupKey":"sync_mov","rating":0}"""))
+        JSONObject(router.handle("POST", "/api/rate", """{"dedupKey":"sync_mov","rating":0}""", auth))
         assertEquals(0.0, db.getItemByDedupKey("sync_mov", pId)!!.userRating, 0.01)
 
-        val livePage = JSONObject(router.handle("GET", "/api/live?tab=ALL&limit=2&offset=1", ""))
+        val livePage = JSONObject(router.handle("GET", "/api/live?tab=ALL&limit=2&offset=1", "", auth))
         assertEquals(2, livePage.getJSONArray("channels").length())
         assertEquals(4, livePage.getInt("totalMatched"))
         assertTrue(livePage.getBoolean("hasMore"))
