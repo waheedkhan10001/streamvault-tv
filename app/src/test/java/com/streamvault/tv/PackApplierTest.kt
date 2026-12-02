@@ -86,7 +86,7 @@ class PackApplierTest {
         assertEquals(1000000, nemo.voteCount)
         assertEquals("A clownfish searches.", nemo.plot)
         assertEquals(listOf("Animation", "Family"), nemo.genres)
-        assertTrue(nemo.posterUrl.startsWith("file:///api/pack/poster/0_500?v="))
+        assertEquals("file:///api/pack/poster/v1/0_500", nemo.posterUrl)
         assertEquals("https://image.tmdb.org/t/p/w780/b1.jpg", nemo.backdropUrl)
         assertEquals("T", all.getValue("show").ratingSource)
         assertTrue(all.getValue("unknown").isEnriched)
