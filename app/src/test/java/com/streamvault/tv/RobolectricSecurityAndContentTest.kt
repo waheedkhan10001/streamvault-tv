@@ -10,7 +10,6 @@ import com.streamvault.tv.data.MediaItem
 import com.streamvault.tv.data.MediaType
 import com.streamvault.tv.data.PreferencesManager
 import com.streamvault.tv.data.StreamVaultDatabase
-import com.streamvault.tv.data.LiveChannel
 import com.streamvault.tv.data.SuperFilterState
 import com.streamvault.tv.data.XtreamCredentials
 import kotlinx.coroutines.CoroutineScope
