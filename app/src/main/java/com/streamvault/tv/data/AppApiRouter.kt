@@ -91,8 +91,10 @@ class AppApiRouter(
                 method == "GET" && path == "/api/probe-versions" -> handleProbeVersions(queryParams)
                 method == "GET" && path == "/api/related" -> handleGetRelated(queryParams)
 
-                // 9. Live TV
+                // 9. Live TV & EPG (#41)
                 method == "GET" && path == "/api/live" -> handleGetLive(queryParams)
+                method == "GET" && path == "/api/epg" -> handleGetEpg(queryParams)
+                method == "POST" && path == "/api/epg/refresh" -> handleRefreshEpg(bodyStr)
                 method == "POST" && path == "/api/diag/js" -> handleDiagFromScreen(bodyStr)
                 method == "GET" && path == "/api/latest" -> handleGetLatest()
                 method == "POST" && path == "/api/live/favorite" -> handleToggleLiveFavorite(bodyStr)
@@ -277,11 +279,11 @@ class AppApiRouter(
         }
         val out = HomeLists(
             q("row all-movies 60", SuperFilterState(minRating = 6.0, sortBy = SortOption.RELEASE_YEAR_DESC), 60),
-            q("row trending 10", SuperFilterState(minRating = 6.8, sortBy = SortOption.RATING_DESC), 10),
+            q("row trending 10", SuperFilterState(minRating = 6.8, sortBy = SortOption.RATING_DESC, minVotes = 100), 10),
             q("row hollywood 28", SuperFilterState(selectedLanguages = setOf("English", "Multi-Audio"), minRating = 6.0, sortBy = SortOption.RELEASE_YEAR_DESC), 28),
             q("row regional 28", SuperFilterState(selectedLanguages = setOf("Hindi", "Urdu", "Punjabi", "Tamil", "Telugu", "Multi-Audio"), sortBy = SortOption.RELEASE_YEAR_DESC), 28),
             q("row action 24", SuperFilterState(includedGenres = setOf("Action", "Thriller"), minRating = 6.5, sortBy = SortOption.RATING_DESC), 24),
-            q("row acclaimed 24", SuperFilterState(minRating = 8.0, sortBy = SortOption.RATING_DESC), 24)
+            q("row acclaimed 24", SuperFilterState(minRating = 8.0, sortBy = SortOption.RATING_DESC, minVotes = 100), 24)
         )
         homeCache = Triple(key, System.currentTimeMillis(), out)
         return out
@@ -373,6 +375,7 @@ class AppApiRouter(
         }
 
         val minRating = filterObj.optDouble("minRating", queryParams["minRating"]?.toDoubleOrNull() ?: 0.0)
+        val minVotes = filterObj.optInt("minVotes", queryParams["minVotes"]?.toIntOrNull() ?: 0)
         val limit = parsed.optInt("limit", filterObj.optInt("limit", 120)).coerceIn(1, 500)
         val offset = parsed.optInt("offset", filterObj.optInt("offset", 0)).coerceAtLeast(0)
 
@@ -416,7 +419,8 @@ class AppApiRouter(
             decade = decade,
             minRating = minRating,
             qualityFilter = quality,
-            sortBy = sortOption
+            sortBy = sortOption,
+            minVotes = minVotes
         )
 
         val activeProf = getActiveUserProfile()
@@ -738,27 +742,42 @@ class AppApiRouter(
         }
 
         val creds = prefs.loadCredentials()
-        val updatedVersions = mutableListOf<JSONObject>()
-
-        for (v in item.versions) {
-            var fileSizeBytes = 0L
-            var fileSizeStr = ""
-            var sizeMb = 0L
-
-            if (!prefs.isPlaybackActive.get() && creds.serverUrl.isNotBlank() && creds.username.isNotBlank() && creds.password.isNotBlank()) {
-                val size = probeStreamSize(creds.serverUrl, creds.username, creds.password, v.streamId, v.containerExtension)
-                if (size > 0L) {
-                    fileSizeBytes = size
-                    fileSizeStr = formatBytes(size)
-                    sizeMb = size / (1024L * 1024L)
+        val cachedSizes = db.getCachedProbeSizes(item.dedupKey).toMutableMap()
+        val canProbe = !prefs.isPlaybackActive.get() && creds.serverUrl.isNotBlank() && (creds.isM3uUrl || (creds.username.isNotBlank() && creds.password.isNotBlank()))
+        val uncached = if (canProbe) item.versions.filter { (cachedSizes[it.streamId] ?: 0L) <= 0L } else emptyList()
+        if (uncached.isNotEmpty()) {
+            val pool = java.util.concurrent.Executors.newFixedThreadPool(minOf(3, uncached.size))
+            try {
+                val futures = uncached.map { v ->
+                    pool.submit(java.util.concurrent.Callable {
+                        if (prefs.isPlaybackActive.get()) return@Callable v.streamId to 0L
+                        val sz = if (creds.isM3uUrl && (v.streamId.startsWith("http://", true) || v.streamId.startsWith("https://", true))) {
+                            probeDirectUrlSize(v.streamId)
+                        } else {
+                            probeStreamSize(creds.serverUrl, creds.username, creds.password, v.streamId, v.containerExtension)
+                        }
+                        v.streamId to sz
+                    })
                 }
+                for (f in futures) {
+                    val (sid, sz) = runCatching { f.get(4500L, java.util.concurrent.TimeUnit.MILLISECONDS) }.getOrNull() ?: continue
+                    if (sz > 0L) cachedSizes[sid] = sz
+                }
+            } finally {
+                pool.shutdownNow()
             }
+        }
 
-            // Quality comes first (labels in the title, clean-print mark, size as a small extra).
-            // Language never outranks quality: a better print in another language wins, the player offers the audio tracks.
-            val isCam = rawTitleIsBadPrint(v.rawTitle)
-            val qualityScore = if (isCam) 1 else printScore(v.rawTitle, v.qualityTag, sizeMb)
-
+        val updatedVersions = mutableListOf<JSONObject>()
+        for (v in item.versions) {
+            val fileSizeBytes = cachedSizes[v.streamId] ?: 0L
+            val fileSizeStr = if (fileSizeBytes > 0L) formatBytes(fileSizeBytes) else ""
+            val isCam = PrintRanker.isCamOrTs(v.rawTitle, v.qualityTag) || rawTitleIsBadPrint(v.rawTitle)
+            val bitrateKbps = PrintRanker.bitrateKbps(fileSizeBytes, item.runtimeMins)
+            val qualityScore = if (isCam) 1 else PrintRanker.scoreVersion(v, fileSizeBytes, item.runtimeMins)
+            if (fileSizeBytes > 0L) {
+                db.saveProbeSize(item.dedupKey, v.streamId, fileSizeBytes, bitrateKbps, qualityScore)
+            }
             val obj = JSONObject().apply {
                 put("streamId", v.streamId)
                 put("rawTitle", v.rawTitle)
@@ -767,6 +786,7 @@ class AppApiRouter(
                 put("containerExtension", v.containerExtension)
                 put("fileSizeBytes", fileSizeBytes)
                 put("fileSizeStr", fileSizeStr)
+                put("bitrateKbps", bitrateKbps)
                 put("qualityScore", qualityScore)
                 put("isCam", isCam)
             }
@@ -784,6 +804,93 @@ class AppApiRouter(
             put("ok", true)
             put("versions", resArr)
         }.toString()
+    }
+
+    private fun probeDirectUrlSize(urlStr: String): Long {
+        return try {
+            val conn = (java.net.URL(urlStr).openConnection() as java.net.HttpURLConnection).apply {
+                requestMethod = "GET"
+                setRequestProperty("Range", "bytes=0-10")
+                setRequestProperty("User-Agent", "IPTVSmartersPlayer/1.0")
+                connectTimeout = 3000
+                readTimeout = 3000
+                instanceFollowRedirects = true
+            }
+            try {
+                if (conn.responseCode in 200..299) {
+                    val cr = conn.getHeaderField("Content-Range") ?: ""
+                    val m = Regex("""/(\d+)$""").find(cr)
+                    m?.groupValues?.get(1)?.toLongOrNull() ?: conn.contentLengthLong.takeIf { it > 1000L } ?: 0L
+                } else 0L
+            } finally {
+                conn.disconnect()
+            }
+        } catch (_: Exception) { 0L }
+    }
+
+    private fun handleGetEpg(queryParams: Map<String, String>): String {
+        val streamId = queryParams["streamId"].orEmpty().trim()
+        val epgId = queryParams["epgChannelId"].orEmpty().trim()
+        if (streamId.isBlank() && epgId.isBlank()) {
+            return """{"ok":false,"error":"streamId or epgChannelId is required"}"""
+        }
+        val activeProf = getActiveUserProfile()
+        if (activeProf.isKids) return """{"ok":true,"listings":[]}"""
+        val out = JSONArray()
+        val creds = prefs.loadCredentials()
+        if (creds.isConfigured && !creds.isM3uUrl && !prefs.isPlaybackActive.get() && streamId.isNotBlank()) {
+            runCatching {
+                fun enc(s: String) = java.net.URLEncoder.encode(s, "UTF-8")
+                val u = "${creds.normalizedServerUrl}/player_api.php?username=${enc(creds.username)}&password=${enc(creds.password)}&action=get_short_epg&stream_id=${enc(streamId)}&limit=4"
+                val conn = (java.net.URL(u).openConnection() as java.net.HttpURLConnection).apply {
+                    requestMethod = "GET"; connectTimeout = 5000; readTimeout = 5000
+                }
+                val body = try {
+                    if (conn.responseCode in 200..299) conn.inputStream.bufferedReader().use { it.readText() } else ""
+                } finally { conn.disconnect() }
+                val listings = JSONObject(body.ifBlank { "{}" }).optJSONArray("epg_listings")
+                if (listings != null) {
+                    for (i in 0 until listings.length()) {
+                        val o = listings.getJSONObject(i)
+                        out.put(JSONObject().apply {
+                            put("title", o.optString("title"))
+                            put("start", o.optString("start"))
+                            put("stop", o.optString("end").ifBlank { o.optString("stop") })
+                            put("description", o.optString("description"))
+                        })
+                    }
+                }
+            }
+        }
+        return JSONObject().apply { put("ok", true); put("listings", out) }.toString()
+    }
+
+    private fun handleRefreshEpg(bodyStr: String): String {
+        val obj = runCatching { JSONObject(bodyStr.ifBlank { "{}" }) }.getOrDefault(JSONObject())
+        val xmltvUrl = obj.optString("xmltvUrl").trim().ifBlank {
+            val creds = prefs.loadCredentials()
+            if (creds.isConfigured && !creds.isM3uUrl) {
+                fun enc(s: String) = java.net.URLEncoder.encode(s, "UTF-8")
+                "${creds.normalizedServerUrl}/xmltv.php?username=${enc(creds.username)}&password=${enc(creds.password)}"
+            } else ""
+        }
+        if (xmltvUrl.isBlank()) return """{"ok":false,"error":"No XMLTV URL configured"}"""
+        val visibleIds = db.getVisibleLiveChannelEpgIds(200)
+        return try {
+            val conn = (java.net.URL(xmltvUrl).openConnection() as java.net.HttpURLConnection).apply {
+                requestMethod = "GET"; connectTimeout = 10000; readTimeout = 20000; instanceFollowRedirects = true
+            }
+            val updates = try {
+                if (conn.responseCode !in 200..299) return """{"ok":false,"error":"XMLTV HTTP ${conn.responseCode}"}"""
+                conn.inputStream.buffered(65536).use { ins ->
+                    M3uAndEpgImporter.parseXmltvNowNext(ins, visibleIds, System.currentTimeMillis(), 24, 5000)
+                }
+            } finally { conn.disconnect() }
+            val rows = db.updateLiveChannelEpg(updates)
+            JSONObject().apply { put("ok", true); put("channelsUpdated", rows); put("epgMatched", updates.size) }.toString()
+        } catch (e: Exception) {
+            JSONObject().apply { put("ok", false); put("error", e.localizedMessage ?: "EPG refresh failed") }.toString()
+        }
     }
 
     private fun probeStreamSize(
@@ -1452,7 +1559,9 @@ class AppApiRouter(
         var serverUrl = obj.optString("serverUrl").trim().removeSuffix("/")
         val username = obj.optString("username").trim()
         val password = obj.optString("password").trim()
-        if (serverUrl.isBlank() || username.isBlank() || password.isBlank()) {
+        val lowerUrl = serverUrl.lowercase(Locale.ROOT)
+        val looksM3u = lowerUrl.endsWith(".m3u") || lowerUrl.endsWith(".m3u8") || lowerUrl.contains("type=m3u")
+        if (serverUrl.isBlank() || (!looksM3u && (username.isBlank() || password.isBlank()))) {
             return """{"ok":false,"error":"Server URL, username, and password are required"}"""
         }
         if (!serverUrl.startsWith("http://", ignoreCase = true) && !serverUrl.startsWith("https://", ignoreCase = true)) {
@@ -1462,6 +1571,24 @@ class AppApiRouter(
         val scheme = parsedUri?.scheme?.lowercase(Locale.ROOT) ?: ""
         if ((scheme != "http" && scheme != "https") || parsedUri?.host.isNullOrBlank()) {
             return """{"ok":false,"error":"Invalid IPTV Server URL"}"""
+        }
+        if (looksM3u) {
+            return try {
+                val conn = (java.net.URL(serverUrl).openConnection() as java.net.HttpURLConnection).apply {
+                    requestMethod = "GET"; connectTimeout = 8000; readTimeout = 8000; instanceFollowRedirects = true
+                }
+                val head = try {
+                    if (conn.responseCode !in 200..299) return JSONObject().apply { put("ok", false); put("error", "M3U server answered HTTP ${conn.responseCode}") }.toString()
+                    conn.inputStream.bufferedReader().use { r ->
+                        val buf = CharArray(512); val n = r.read(buf); if (n > 0) String(buf, 0, n) else ""
+                    }
+                } finally { conn.disconnect() }
+                if (!head.contains("#EXTM3U", ignoreCase = true) && !head.contains("#EXTINF", ignoreCase = true)) {
+                    """{"ok":false,"error":"The M3U address did not return a valid #EXTM3U playlist"}"""
+                } else """{"ok":true}"""
+            } catch (e: Exception) {
+                JSONObject().apply { put("ok", false); put("error", e.localizedMessage ?: "Could not open M3U playlist") }.toString()
+            }
         }
         return try {
             fun enc(s: String) = java.net.URLEncoder.encode(s, "UTF-8")
@@ -1583,6 +1710,9 @@ class AppApiRouter(
             } else if (activeProf.isKids) {
                 return JSONObject().apply { put("ok", false); put("error", "kids"); put("message", "This title is not available in Kids mode.") }.toString()
             }
+        }
+        if (id.startsWith("http://", ignoreCase = true) || id.startsWith("https://", ignoreCase = true)) {
+            return JSONObject().apply { put("ok", true); put("url", id) }.toString()
         }
         fun enc(s: String) = java.net.URLEncoder.encode(s, "UTF-8").replace("+", "%20")
         val url = "${creds.normalizedServerUrl}/$kind/${enc(creds.username)}/${enc(creds.password)}/${enc(id)}.$ext"

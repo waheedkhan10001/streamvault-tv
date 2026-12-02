@@ -127,17 +127,23 @@ async function pollCatalogStrip() {
 window.addEventListener('load', () => { setTimeout(pollCatalogStrip, 1500); });
 
 
-// Rating as shown on screen: a coloured star + the number. Yellow star = IMDb rating, bronze star = TMDB rating
-// (the detail screen also shows the vote count).
+// Rating as shown on screen: hide sparse scores (<100 known votes -> "New"); badge IMDb vs TMDB + vote count (#39).
+function isSparseRating(m) {
+  return Boolean(m && typeof m.voteCount === 'number' && m.voteCount >= 0 && m.voteCount < 100);
+}
 function ratingStar(m) {
+  if (isSparseRating(m)) return '';
   const color = m && m.ratingSource === 'T' ? '#CD7F32' : '#FFC83D';
   return `<span style="color:${color}">★</span>`;
 }
 function ratingText(m, withVotes) {
+  if (isSparseRating(m)) return 'New';
   const r = Number(m.rating) || 0;
   const v = Number(m.voteCount) || 0;
-  const votes = withVotes && v > 0 ? ` (${v.toLocaleString('en-US')} votes)` : '';
-  return `${r.toFixed(1)}${votes}`;
+  if (!withVotes) return `${r.toFixed(1)}`;
+  const src = m && m.ratingSource === 'T' ? ' TMDB' : (m && m.ratingSource === 'I' ? ' IMDb' : '');
+  const votes = v > 0 ? ` (${v.toLocaleString('en-US')} votes)` : '';
+  return `${r.toFixed(1)}${src}${votes}`;
 }
 
 

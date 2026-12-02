@@ -144,6 +144,8 @@ class PreferencesManager(context: Context) {
             .remove("parental_pin_salt")
             .remove("pin_failed_attempts")
             .remove("pin_lockout_until")
+            .remove("pin_lockout_mono_until")
+            .remove("pin_lockout_mono_ref")
             .apply()
         adultVaultUnlockedSession.set(false)
         extrasUnlockedSession.set(false)

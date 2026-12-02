@@ -394,15 +394,17 @@ class RobolectricSecurityAndContentTest {
         prefs.setAuthToken("tok_test")
         val router = makeRouter()
 
-        // First restore on missing PIN succeeds
-        val first = JSONObject(router.handle("POST", "/api/parental-pin", """{"action":"restore","pinHash":"abc123hash","pinSalt":"salt1"}""", "Bearer tok_test"))
+        // First restore on missing PIN succeeds (#9 requires valid 64-hex or pbkdf2 hash)
+        val h1 = "a".repeat(64)
+        val h2 = "b".repeat(64)
+        val first = JSONObject(router.handle("POST", "/api/parental-pin", """{"action":"restore","pinHash":"$h1","pinSalt":"salt1234"}""", "Bearer tok_test"))
         assertTrue(first.optBoolean("success", false))
-        assertEquals("abc123hash", prefs.getPinHash())
+        assertEquals(h1, prefs.getPinHash())
 
         // Second restore must NOT overwrite existing PIN
-        val second = JSONObject(router.handle("POST", "/api/parental-pin", """{"action":"restore","pinHash":"evilhash","pinSalt":"salt2"}""", "Bearer tok_test"))
+        val second = JSONObject(router.handle("POST", "/api/parental-pin", """{"action":"restore","pinHash":"$h2","pinSalt":"salt5678"}""", "Bearer tok_test"))
         assertFalse(second.optBoolean("success", true))
-        assertEquals("abc123hash", prefs.getPinHash())
+        assertEquals(h1, prefs.getPinHash())
         router.shutdown()
     }
 

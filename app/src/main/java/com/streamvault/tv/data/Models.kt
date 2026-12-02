@@ -36,8 +36,14 @@ data class XtreamCredentials(
     val hiddenLanguages: Set<String> = emptySet(),
     val preferredSubtitleLanguages: List<String> = listOf("en", "ur", "hi", "ar")
 ) {
+    val isM3uUrl: Boolean
+        get() {
+            val lower = serverUrl.trim().lowercase(Locale.ROOT)
+            return lower.endsWith(".m3u") || lower.endsWith(".m3u8") || lower.contains("type=m3u")
+        }
+
     val isConfigured: Boolean
-        get() = serverUrl.isNotBlank() && username.isNotBlank() && password.isNotBlank()
+        get() = serverUrl.isNotBlank() && (isM3uUrl || (username.isNotBlank() && password.isNotBlank()))
 
     val normalizedServerUrl: String
         get() {
@@ -299,7 +305,8 @@ data class SuperFilterState(
     val serverCategoryId: String? = null,
     val actorFilter: String? = null,
     val directorFilter: String? = null,
-    val sortBy: SortOption = SortOption.NEWLY_ADDED
+    val sortBy: SortOption = SortOption.NEWLY_ADDED,
+    val minVotes: Int = 0
 ) {
     val activeFilterCount: Int
         get() {
@@ -316,6 +323,7 @@ data class SuperFilterState(
             if (serverCategoryId != null) count++
             if (actorFilter != null) count++
             if (directorFilter != null) count++
+            if (minVotes > 0) count++
             return count
         }
 
@@ -360,6 +368,7 @@ data class SuperFilterState(
         if (actorFilter != null) put("actorFilter", actorFilter)
         if (directorFilter != null) put("directorFilter", directorFilter)
         put("sortBy", sortBy.name)
+        if (minVotes > 0) put("minVotes", minVotes)
     }
 
     companion object {
@@ -399,7 +408,8 @@ data class SuperFilterState(
                 directorFilter = obj.optString("directorFilter").takeIf { it.isNotBlank() },
                 sortBy = runCatching {
                     SortOption.valueOf(obj.optString("sortBy", "NEWLY_ADDED"))
-                }.getOrDefault(SortOption.NEWLY_ADDED)
+                }.getOrDefault(SortOption.NEWLY_ADDED),
+                minVotes = obj.optInt("minVotes", 0)
             )
         }
     }

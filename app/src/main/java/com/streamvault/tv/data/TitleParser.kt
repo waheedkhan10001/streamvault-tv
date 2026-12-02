@@ -420,4 +420,26 @@ object TitleParser {
             else -> null
         }
     }
+
+    /**
+     * Type-isolated stable dedup key (#29): Movies and Series never collide even on shared
+     * TMDB numeric ids, and provider ids alone never anchor identity.
+     */
+    fun buildStableDedupKey(
+        mediaType: MediaType,
+        cleanTitle: String,
+        year: Int,
+        validatedTmdbId: Int = 0
+    ): String {
+        val prefix = if (mediaType == MediaType.SERIES) "tv" else "movie"
+        if (validatedTmdbId > 0) return "$prefix:tmdb:$validatedTmdbId"
+        val normalized = Normalizer.normalize(cleanTitle, Normalizer.Form.NFKD)
+            .lowercase(Locale.ROOT)
+        val normKey = NON_ALNUM_UNICODE_REGEX.replace(normalized, "")
+        return when {
+            year >= 1888 && normKey.length >= 2 -> "$prefix:$normKey:$year"
+            normKey.length >= 2 -> "$prefix:$normKey"
+            else -> "$prefix:raw:${cleanTitle.hashCode()}"
+        }
+    }
 }
