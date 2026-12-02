@@ -445,6 +445,7 @@ class CatalogSyncEngine(
                         qualityTag = parsed.qualityBadges.joinToString(" "),
                         subtitleTag = parsed.subtitleHint,
                         containerExtension = ext,
+                        categoryId = "",
                         categoryName = cat,
                         addedTimestamp = System.currentTimeMillis() / 1000
                     )
