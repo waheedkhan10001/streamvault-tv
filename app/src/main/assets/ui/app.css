@@ -103,7 +103,9 @@
   }
   .tv-focusable:focus, .tv-focusable.tv-focused {
     border-color: #FFFFFF !important;
-    box-shadow: 0 0 0 2px var(--red), 0 8px 24px rgba(var(--theme-deep-rgb), 0.45) !important;
+    outline: 2.5px solid #FFFFFF;
+    outline-offset: 1px;
+    box-shadow: 0 0 0 4px var(--theme-accent), 0 8px 24px rgba(var(--theme-deep-rgb), 0.55) !important;
     transform: scale(1.06) !important;
     z-index: 10;
   }
@@ -220,10 +222,15 @@
   }
   .status-dot { width: 7px; height: 7px; border-radius: 50%; background: var(--green); display: inline-block; margin-right: 6px; }
 
-  /* Main Viewport */
+  /* Main Viewport (safe overscan bottom cushion so TMDB attribution & lower cards never clip) */
   .viewport {
     flex: 1; height: 100vh; overflow-y: auto; position: relative;
     scroll-behavior: auto; background: var(--bg);
+    padding-bottom: 44px; box-sizing: border-box;
+  }
+  #settingsAboutCard {
+    margin-bottom: 24px;
+    flex-shrink: 0;
   }
   /* Catalog loading strip (small, quiet, never takes focus) */
   #catalogStrip {

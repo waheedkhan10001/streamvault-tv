@@ -139,18 +139,18 @@ async function navigateToTab(tabId, customFilter = null, focusFirstCard = false)
     }
     openVaultPanel(vp, 'EXTRAS', focusFirstCard);
   } else if (tabId === 'LATEST') {
-    await loadLatest(vp, focusFirstCard);
+    await loadLatest(vp, focusFirstCard, myNavSeq);
   } else if (tabId === 'LIVE_TV') {
     if (currentActiveProfile && currentActiveProfile.isKids) {
       showToast('Live TV is not available in Kids Mode');
       navigateToTab('HOME');
       return;
     }
-    await loadLiveTv(vp);
+    await loadLiveTv(vp, myNavSeq);
   } else if (tabId === 'WATCHLIST') {
-    await loadWatchlist(vp);
+    await loadWatchlist(vp, myNavSeq);
   } else if (tabId === 'PROFILE') {
-    await loadProfile(vp);
+    await loadProfile(vp, myNavSeq);
   } else if (tabId === 'SETTINGS') {
     loadSettings(vp);
     const paintEnrich = () => updateEnrichStatusRow((appStatus && appStatus.syncStatus) || {});
@@ -376,7 +376,7 @@ function loadSuperFilter(vp, titleOverride = 'Search') {
               ${[2026, 2025, 2024, 2023, 2022, 2021, 2020].map((y) => `
                 <div tabindex="0" class="dropdown-option tv-focusable ${filterState.yearFilter === y ? 'selected' : ''}" onclick="selectFilterYear(${Number(y) || 0})" onfocus="playNavSound()">${y}</div>
               `).join('')}
-              <div tabindex="0" class="dropdown-option tv-focusable ${filterState.decade === 2010 ? 'selected' : ''}" onclick="selectFilterYear(2010)" onfocus="playNavSound()">2010s</div>
+              <div tabindex="0" class="dropdown-option tv-focusable ${filterState.decade === 2010 ? 'selected' : ''}" onclick="selectFilterDecade(2010)" onfocus="playNavSound()">2010s</div>
             </div>
           </div>
 
@@ -587,10 +587,12 @@ function selectFilterGenre(g) {
 }
 
 function selectFilterDecade(d) {
+  filterState.yearFilter = null;
   filterState.decade = d;
   closeAllDropdowns();
-  loadSuperFilter(document.getElementById('mainViewport'));
-  focusFilterPill('dropYear');
+  const title = currentTab === 'VAULT_18' ? '18+ Vault' : currentTab === 'EXTRAS' ? 'Extras' : currentTab === 'SERIES' ? 'Series' : currentTab === 'MOVIES' ? 'Movies' : 'Search';
+  loadSuperFilter(document.getElementById('mainViewport'), title);
+  focusFilterPill(currentTab === 'VAULT_18' ? 'dropAdultYear' : 'dropYear');
 }
 
 function selectFilterLang(l) {
@@ -717,12 +719,36 @@ const MAX_WINDOW_CARDS = 300;
 const BATCH_SIZE = 120;
 
 function getGridColumns(grid) {
+  if (!grid) return 5;
+  const cards = grid.querySelectorAll('.poster-card');
+  if (cards.length > 1) {
+    const firstTop = cards[0].offsetTop;
+    let count = 0;
+    for (let i = 0; i < cards.length && i < 12; i++) {
+      if (Math.abs(cards[i].offsetTop - firstTop) <= 4) count++;
+      else break;
+    }
+    if (count >= 1) return count;
+  }
   return 5;
 }
 
 function getGridRowHeight(grid) {
-  const firstCard = grid.querySelector('.poster-card');
+  const cards = grid ? grid.querySelectorAll('.poster-card') : [];
+  if (cards && cards.length > 1) {
+    const cols = getGridColumns(grid);
+    if (cards[cols]) {
+      const pitch = cards[cols].offsetTop - cards[0].offsetTop;
+      if (pitch > 0) return pitch;
+    }
+  }
+  const firstCard = cards && cards[0];
   return firstCard ? (firstCard.offsetHeight + 16) : 310;
+}
+
+function getTopSpacerHeight(grid) {
+  const spacer = document.getElementById('gridTopSpacer');
+  return spacer ? (parseFloat(spacer.style.height) || spacer.offsetHeight || 0) : 0;
 }
 
 function updateTopSpacer(grid) {
@@ -747,11 +773,13 @@ function updateTopSpacer(grid) {
 
 function restorePreviousGridWindow() {
   const grid = document.getElementById('filterResultsGrid');
-  if (!grid || windowStartIdx <= 0) return false;
-  const restoreCount = Math.min(BATCH_SIZE, windowStartIdx);
+  if (!grid || windowStartIdx <= 0) return 0;
+  const cols = getGridColumns(grid);
+  const alignedBatch = Math.max(cols, Math.floor(BATCH_SIZE / cols) * cols);
+  const restoreCount = Math.min(alignedBatch, windowStartIdx);
   const newStart = windowStartIdx - restoreCount;
   const prevItems = cachedFilterItems.slice(newStart, windowStartIdx);
-  if (prevItems.length === 0) return false;
+  if (prevItems.length === 0) return 0;
 
   windowStartIdx = newStart;
   updateTopSpacer(grid);
@@ -768,10 +796,11 @@ function restorePreviousGridWindow() {
     }
   }
 
-  // Prune from bottom to keep DOM strictly within MAX_WINDOW_CARDS
+  // Prune from bottom on row boundaries to keep DOM within MAX_WINDOW_CARDS
   const allCards = Array.from(grid.querySelectorAll('.poster-card'));
-  if (allCards.length > MAX_WINDOW_CARDS) {
-    const pruneFromBottom = allCards.slice(MAX_WINDOW_CARDS);
+  const maxAligned = Math.max(cols, Math.floor(MAX_WINDOW_CARDS / cols) * cols);
+  if (allCards.length > maxAligned) {
+    const pruneFromBottom = allCards.slice(maxAligned);
     pruneFromBottom.forEach(c => c.remove());
   }
 
@@ -780,7 +809,7 @@ function restorePreviousGridWindow() {
   if (countLbl) {
     countLbl.innerText = `Showing ${windowStartIdx + 1} - ${windowStartIdx + curCount} of ${currentTotalFilterMatched.toLocaleString()} titles`;
   }
-  return true;
+  return prevItems.length;
 }
 
 async function executeFilterQuery(append = false) {
@@ -833,10 +862,12 @@ async function executeFilterQuery(append = false) {
           grid.appendChild(tempDiv.firstChild);
         }
 
-        // Sliding Window Guard: Prune from top if DOM exceeds MAX_WINDOW_CARDS
+        // Sliding Window Guard: Prune full rows from top if DOM exceeds MAX_WINDOW_CARDS
         const allCards = Array.from(grid.querySelectorAll('.poster-card'));
         if (allCards.length > MAX_WINDOW_CARDS) {
-          const pruneCount = BATCH_SIZE;
+          const cols = getGridColumns(grid);
+          const alignedBatch = Math.max(cols, Math.floor(BATCH_SIZE / cols) * cols);
+          const pruneCount = Math.min(alignedBatch, allCards.length - cols);
           for (let i = 0; i < pruneCount; i++) {
             if (allCards[i]) allCards[i].remove();
           }
@@ -896,16 +927,24 @@ async function executeFilterQuery(append = false) {
     }
     grid.innerHTML = items.map((m) => renderPosterCard(m)).join('');
 
-    // Attach scroll listener for smooth infinite scrolling and window re-hydration
-    grid.onscroll = () => {
-      if (grid.scrollTop + grid.clientHeight >= grid.scrollHeight - 600) {
+    // Attach scroll listener to both grid and viewport for smooth infinite scrolling and gapless upward restoration
+    const onGridViewportScroll = () => {
+      const vp = document.getElementById('mainViewport');
+      const gTop = grid.scrollTop || 0;
+      const vTop = vp ? vp.scrollTop : 0;
+      const spacerBottom = getTopSpacerHeight(grid) + getGridRowHeight(grid) * 2;
+      if ((grid.scrollTop + grid.clientHeight >= grid.scrollHeight - 600) || (vp && vp.scrollTop + vp.clientHeight >= vp.scrollHeight - 600)) {
         if (hasMoreFilterResults && !isLoadingMoreFilter) {
           executeFilterQuery(true);
         }
-      } else if (grid.scrollTop <= 200 && windowStartIdx > 0) {
+      }
+      if (windowStartIdx > 0 && (gTop <= spacerBottom || vTop <= spacerBottom)) {
         restorePreviousGridWindow();
       }
     };
+    grid.onscroll = onGridViewportScroll;
+    const vpEl = document.getElementById('mainViewport');
+    if (vpEl) vpEl.onscroll = onGridViewportScroll;
   } catch (err) {
     if (countLbl) countLbl.innerText = 'Search error';
     isLoadingMoreFilter = false; pendingFilterDownFrom = null; pendingFilterDownCount = 0;

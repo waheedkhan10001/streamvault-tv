@@ -608,6 +608,7 @@ async function confirmSignOutAccount() {
 const ProfileSyncManager = {
   queueKey: 'sv_pending_profile_sync',
   lastSyncKey: 'sv_last_profile_sync_ts',
+  itemTsKey: 'sv_sync_item_ts',
   timer: null,
   lastError: '',
 
@@ -623,16 +624,32 @@ const ProfileSyncManager = {
     } catch (_) {}
   },
 
+  getItemTimestamps() {
+    try {
+      return JSON.parse(localStorage.getItem(this.itemTsKey) || '{}');
+    } catch (_) { return {}; }
+  },
+
+  setItemTimestamps(map) {
+    try {
+      localStorage.setItem(this.itemTsKey, JSON.stringify(map));
+    } catch (_) {}
+  },
+
   getPendingCount() {
     return this.getQueue().length;
   },
 
-  getLastSyncTimestamp() {
-    return parseInt(localStorage.getItem(this.lastSyncKey) || '0', 10);
+  getLastSyncTimestamp(profileId = null) {
+    const pid = profileId || (window.currentActiveProfile && window.currentActiveProfile.id) || '';
+    const key = pid ? `${this.lastSyncKey}_${pid}` : this.lastSyncKey;
+    return parseInt(localStorage.getItem(key) || '0', 10);
   },
 
-  setLastSyncTimestamp(ts) {
-    localStorage.setItem(this.lastSyncKey, String(ts));
+  setLastSyncTimestamp(ts, profileId = null) {
+    const pid = profileId || (window.currentActiveProfile && window.currentActiveProfile.id) || '';
+    const key = pid ? `${this.lastSyncKey}_${pid}` : this.lastSyncKey;
+    localStorage.setItem(key, String(ts));
   },
 
   recordChange(dataType, itemKey, payload) {
@@ -640,16 +657,20 @@ const ProfileSyncManager = {
     const profileId = (window.currentActiveProfile && window.currentActiveProfile.id) || 'prof_primary';
     const queue = this.getQueue();
     const now = Date.now();
-    payload.updatedAt = now;
+    const safePayload = Object.assign({}, payload || {}, { updatedAt: now });
 
     const existingIdx = queue.findIndex(x => x.profileId === profileId && x.dataType === dataType && x.itemKey === itemKey);
-    const entry = { profileId, dataType, itemKey, data: payload, updatedAt: now };
+    const entry = { profileId, dataType, itemKey, data: safePayload, updatedAt: now };
     if (existingIdx >= 0) {
       queue[existingIdx] = entry;
     } else {
       queue.push(entry);
     }
     this.setQueue(queue);
+
+    const tsMap = this.getItemTimestamps();
+    tsMap[`${profileId}:::${dataType}:::${itemKey}`] = now;
+    this.setItemTimestamps(tsMap);
 
     if (this.timer) clearTimeout(this.timer);
     this.timer = setTimeout(() => {
@@ -677,6 +698,7 @@ const ProfileSyncManager = {
     }
 
     const successfullySentKeys = [];
+    const syncedProfiles = new Set();
     for (const k of Object.keys(groups)) {
       const g = groups[k];
       try {
@@ -691,6 +713,7 @@ const ProfileSyncManager = {
         });
         if (!res.ok) { this.lastError = 'cloud answered ' + res.status; }
         if (res.ok) {
+          syncedProfiles.add(g.profileId);
           for (const it of g.items) {
             successfullySentKeys.push(`${g.profileId}:::${g.dataType}:::${it.itemKey}`);
           }
@@ -705,7 +728,10 @@ const ProfileSyncManager = {
       const currentQueue = this.getQueue();
       const remaining = currentQueue.filter(x => !successfullySentKeys.includes(`${x.profileId}:::${x.dataType}:::${x.itemKey}`));
       this.setQueue(remaining);
-      this.setLastSyncTimestamp(Date.now());
+      const now = Date.now();
+      for (const pid of syncedProfiles) {
+        this.setLastSyncTimestamp(now, pid);
+      }
       renderSyncStatus();
     }
     return this.getQueue().length === 0;
@@ -715,7 +741,7 @@ const ProfileSyncManager = {
     const token = getStoredAuthToken();
     if (!token || !profileId) return;
 
-    const lastSync = this.getLastSyncTimestamp();
+    const lastSync = this.getLastSyncTimestamp(profileId);
     try {
       const res = await fetch(`/api/sync/pull?profile_id=${encodeURIComponent(profileId)}&updated_since=${lastSync}`);
       if (!res.ok) return;
@@ -723,13 +749,23 @@ const ProfileSyncManager = {
       const items = data.items || [];
       if (items.length === 0) return;
 
+      const queue = this.getQueue();
+      const tsMap = this.getItemTimestamps();
       let cwChanged = false;
       let wlChanged = false;
+      let maxRemoteTs = lastSync;
 
       for (const it of items) {
         const itemData = it.data || {};
+        const remoteTs = Number(it.updatedAt || itemData.updatedAt || 0);
+        if (remoteTs > maxRemoteTs) maxRemoteTs = remoteTs;
+        const compositeKey = `${profileId}:::${it.dataType}:::${it.itemKey || 'list'}`;
+        const queued = queue.find(x => x.profileId === profileId && x.dataType === it.dataType && x.itemKey === (it.itemKey || 'list'));
+        const localTs = Math.max(queued ? Number(queued.updatedAt || 0) : 0, Number(tsMap[compositeKey] || 0));
+        if (remoteTs > 0 && localTs >= remoteTs) continue;
+
         if (it.dataType === 'progress') {
-          if (it.itemKey && itemData.resumePositionMs !== undefined) {
+          if (it.itemKey && (itemData.resumePositionMs !== undefined || itemData.isWatched !== undefined)) {
             await fetch('/api/progress', {
               method: 'POST',
               headers: { 'Content-Type': 'application/json' },
@@ -737,7 +773,7 @@ const ProfileSyncManager = {
                 dedupKey: it.itemKey,
                 positionMs: itemData.resumePositionMs || 0,
                 durationMs: itemData.durationMs || 0,
-                isWatched: itemData.isWatched || false
+                isWatched: itemData.isWatched !== undefined ? Boolean(itemData.isWatched) : false
               })
             }).catch(() => {});
             cwChanged = true;
@@ -749,19 +785,19 @@ const ProfileSyncManager = {
               headers: { 'Content-Type': 'application/json' },
               body: JSON.stringify({
                 dedupKey: it.itemKey,
-                inWatchlist: itemData.inWatchlist
+                inWatchlist: Boolean(itemData.inWatchlist)
               })
             }).catch(() => {});
             wlChanged = true;
           }
         } else if (it.dataType === 'ratings') {
-          if (it.itemKey && itemData.userRating) {
+          if (it.itemKey && itemData.userRating !== undefined) {
             await fetch('/api/rate', {
               method: 'POST',
               headers: { 'Content-Type': 'application/json' },
               body: JSON.stringify({
                 dedupKey: it.itemKey,
-                rating: itemData.userRating
+                rating: Number(itemData.userRating) || 0
               })
             }).catch(() => {});
           }
@@ -780,9 +816,12 @@ const ProfileSyncManager = {
             applyProfileTheme(itemData.theme);
           }
         }
+
+        if (remoteTs > 0) tsMap[compositeKey] = remoteTs;
       }
 
-      this.setLastSyncTimestamp(Date.now());
+      this.setItemTimestamps(tsMap);
+      this.setLastSyncTimestamp(maxRemoteTs || Date.now(), profileId);
       if (cwChanged || wlChanged) {
         if (currentTab === 'HOME') { const vp = document.getElementById('mainViewport'); if (vp) loadHome(vp); }
       }

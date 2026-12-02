@@ -222,13 +222,14 @@ async function confirmCreateProfile() {
     closeAddProfileModal();
     showToast(`✓ Profile "${name}" created`);
     
-    // Mirror to cloud worker in background if authed
+    // Mirror to cloud worker in background using the same local profile id
     const token = getStoredAuthToken();
+    const createdId = (d.profile && (d.profile.id || d.profile.profileId)) || '';
     if (token) {
       fetch(CLOUD_SYNC_BASE + '/api/profiles/create', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json', 'Authorization': 'Bearer ' + token },
-        body: JSON.stringify({ displayName: name, avatarColor: newProfileAvatarColor, theme: 'purple', isKids: newProfileIsKids })
+        body: JSON.stringify({ profileId: createdId, displayName: name, avatarColor: newProfileAvatarColor, theme: 'purple', isKids: newProfileIsKids })
       }).catch(() => null);
     }
     

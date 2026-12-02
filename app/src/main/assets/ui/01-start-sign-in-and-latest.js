@@ -1,6 +1,6 @@
 // Smart Universal Network Routing for Cloud and Native Standalone TV
 function jsArg(v) { return escapeHtml(JSON.stringify(String(v == null ? '' : v))); }
-const CLOUD_SYNC_BASE = 'https://streamvault-sync.streamvault-app.workers.dev';
+const CLOUD_SYNC_BASE = (window.AndroidApp && typeof window.AndroidApp.getCloudBaseUrl === 'function' && window.AndroidApp.getCloudBaseUrl()) || 'https://streamvault-sync.streamvault-app.workers.dev';
 
 window.__svApiSeq = 0;
 window.__svApiPending = {};
@@ -8,8 +8,10 @@ window.__svApiDone = function (id, res) { const f = window.__svApiPending[id]; i
 const _rawFetch = window.fetch.bind(window);
 window.fetch = function(input, init) {
   const token = localStorage.getItem('sv_auth_token') || '';
+  const urlStr = typeof input === 'string' ? input : ((input && input.url) || '');
+  const isTrustedApi = urlStr.startsWith('/api/') || urlStr.startsWith(CLOUD_SYNC_BASE);
   const headers = Object.assign({}, (init && init.headers) || {});
-  if (token && !headers['Authorization'] && !headers['authorization']) {
+  if (token && isTrustedApi && !headers['Authorization'] && !headers['authorization']) {
     headers['Authorization'] = 'Bearer ' + token;
   }
   const newInit = Object.assign({}, init, { headers });
@@ -684,12 +686,15 @@ async function init() {
 let latestData = null;
 let latestPanel = 'MOVIES';
 
-async function loadLatest(vp, focusFirst = false) {
+async function loadLatest(vp, focusFirst = false, navSeq = undefined) {
   vp.innerHTML = '<div style="padding:40px;color:var(--muted);">Loading...</div>';
   try {
     const res = await fetch('/api/latest');
-    latestData = await res.json();
+    const parsed = await res.json();
+    if ((navSeq !== undefined && navSeq !== navLoadSeq) || currentTab !== 'LATEST') return;
+    latestData = parsed;
   } catch (err) {
+    if ((navSeq !== undefined && navSeq !== navLoadSeq) || currentTab !== 'LATEST') return;
     vp.innerHTML = `<div style="padding:40px;color:#EF4444;">Could not load the latest titles: ${escapeHtml(err.message)}</div>`;
     return;
   }

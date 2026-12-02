@@ -1,4 +1,9 @@
-async function loadLiveTv(vp) {
+const LIVE_PAGE_SIZE = 100;
+let liveTotalMatched = 0;
+window.liveHasMore = false;
+window.liveLoadingMore = false;
+
+async function loadLiveTv(vp, navSeq = undefined) {
   vp.innerHTML = `
     <div class="live-view-container">
       <div style="display:flex;gap:12px;margin-bottom:14px;max-width:900px;">
@@ -14,13 +19,13 @@ async function loadLiveTv(vp) {
       <div class="live-grid" id="liveGrid">Loading channels...</div>
     </div>
   `;
-  await fetchLiveChannels();
+  await fetchLiveChannels(true, false, navSeq);
 }
 
 function onLiveSearchInput(val) {
   currentLiveSearch = val;
   if (queryDebounceTimer) clearTimeout(queryDebounceTimer);
-  queryDebounceTimer = setTimeout(fetchLiveChannels, 200);
+  queryDebounceTimer = setTimeout(() => fetchLiveChannels(true, false), 200);
 }
 
 function selectLiveTab(tabId) {
@@ -39,42 +44,11 @@ function selectLiveTab(tabId) {
       }
     });
   }
-  fetchLiveChannels(false);
+  fetchLiveChannels(false, false);
 }
 
-async function fetchLiveChannels(rebuildTabs = true) {
-  const tabContainer = document.getElementById('liveTabBar');
-  const grid = document.getElementById('liveGrid');
-  if (!grid) return;
-
-  const liveGroup = currentTab === 'VAULT_18' ? 'adult' : currentTab === 'EXTRAS' ? 'extras' : 'normal';
-  const url = `/api/live?tab=${encodeURIComponent(currentLiveTab)}&q=${encodeURIComponent(currentLiveSearch)}&group=${liveGroup}`;
-  try {
-    const res = await fetch(url);
-    const data = await res.json();
-    const tabs = data.tabs || [];
-    const channels = data.channels || [];
-
-    if (tabContainer && (rebuildTabs || tabContainer.children.length === 0)) {
-      tabContainer.innerHTML = tabs.map((t) => `
-        <button tabindex="0" data-tab-id="${t.id}" class="live-tab-btn tv-focusable ${currentLiveTab === t.id ? 'active' : ''}" onclick="selectLiveTab(${jsArg(t.id)})">
-          ${t.label}
-        </button>
-      `).join('');
-      const activeBtn = tabContainer.querySelector(`.live-tab-btn[data-tab-id="${currentLiveTab}"]`);
-      if (activeBtn && document.activeElement && document.activeElement.classList && document.activeElement.classList.contains('live-tab-btn')) {
-        activeBtn.focus();
-      }
-    }
-
-    if (channels.length === 0) {
-      grid.innerHTML = '<div style="grid-column:1/-1;padding:40px;color:var(--muted);text-align:center;">No channels found for this category.</div>';
-      return;
-    }
-
-    liveZapList = channels;
-    grid.innerHTML = channels.map((ch) => {
-      return `
+function renderLiveChannelCardsHtml(channels) {
+  return channels.map((ch) => `
         <div class="live-channel-card">
           <div class="channel-left">
             ${renderChannelBadge(ch)}
@@ -92,10 +66,72 @@ async function fetchLiveChannels(rebuildTabs = true) {
             </button>
           </div>
         </div>
-      `;
-    }).join('');
+      `).join('');
+}
+
+async function fetchLiveChannels(rebuildTabs = true, append = false, navSeq = undefined) {
+  const tabContainer = document.getElementById('liveTabBar');
+  const grid = document.getElementById('liveGrid');
+  if (!grid) return;
+  if (append && (window.liveLoadingMore || !window.liveHasMore)) return;
+  if (append) window.liveLoadingMore = true;
+
+  const liveGroup = currentTab === 'VAULT_18' ? 'adult' : currentTab === 'EXTRAS' ? 'extras' : 'normal';
+  const offset = append ? liveZapList.length : 0;
+  const url = `/api/live?tab=${encodeURIComponent(currentLiveTab)}&q=${encodeURIComponent(currentLiveSearch)}&group=${liveGroup}&limit=${LIVE_PAGE_SIZE}&offset=${offset}`;
+  try {
+    const res = await fetch(url);
+    const data = await res.json();
+    if (navSeq !== undefined && navSeq !== navLoadSeq) return;
+    if (!['LIVE_TV', 'VAULT_18', 'EXTRAS'].includes(currentTab)) return;
+    const tabs = data.tabs || [];
+    const channels = data.channels || [];
+    liveTotalMatched = data.totalMatched !== undefined ? Number(data.totalMatched) : (data.matchedCount !== undefined ? Number(data.matchedCount) : channels.length);
+    window.liveHasMore = Boolean(data.hasMore);
+
+    if (tabContainer && (rebuildTabs || tabContainer.children.length === 0)) {
+      tabContainer.innerHTML = tabs.map((t) => `
+        <button tabindex="0" data-tab-id="${t.id}" class="live-tab-btn tv-focusable ${currentLiveTab === t.id ? 'active' : ''}" onclick="selectLiveTab(${jsArg(t.id)})">
+          ${t.label}
+        </button>
+      `).join('');
+      const activeBtn = tabContainer.querySelector(`.live-tab-btn[data-tab-id="${currentLiveTab}"]`);
+      if (activeBtn && document.activeElement && document.activeElement.classList && document.activeElement.classList.contains('live-tab-btn')) {
+        activeBtn.focus();
+      }
+    }
+
+    document.getElementById('btnLoadMoreLiveWrap')?.remove();
+
+    if (!append && channels.length === 0) {
+      liveZapList = [];
+      grid.innerHTML = '<div style="grid-column:1/-1;padding:40px;color:var(--muted);text-align:center;">No channels found for this category.</div>';
+      return;
+    }
+
+    if (append) {
+      liveZapList = liveZapList.concat(channels);
+      grid.insertAdjacentHTML('beforeend', renderLiveChannelCardsHtml(channels));
+    } else {
+      liveZapList = channels;
+      grid.innerHTML = renderLiveChannelCardsHtml(channels);
+    }
+
+    if (window.liveHasMore) {
+      grid.insertAdjacentHTML('beforeend', `
+        <div id="btnLoadMoreLiveWrap" style="grid-column:1/-1;display:flex;justify-content:center;padding:10px 0 6px 0;">
+          <button tabindex="0" id="btnLoadMoreLive" class="btn tv-focusable" style="padding:7px 16px;font-size:12px;" onclick="fetchLiveChannels(false, true)">
+            Load more channels (${liveZapList.length} of ${liveTotalMatched.toLocaleString()})
+          </button>
+        </div>
+      `);
+    }
   } catch (err) {
-    grid.innerHTML = `<div style="grid-column:1/-1;padding:40px;color:#EF4444;">Error loading channels: ${escapeHtml(err.message)}</div>`;
+    if (!append) {
+      grid.innerHTML = `<div style="grid-column:1/-1;padding:40px;color:#EF4444;">Error loading channels: ${escapeHtml(err.message)}</div>`;
+    }
+  } finally {
+    window.liveLoadingMore = false;
   }
 }
 
@@ -136,10 +172,33 @@ function renderChannelBadge(ch) {
 }
 
 // 4. WATCHLIST
-async function loadWatchlist(vp) {
+async function checkForAppUpdate() {
+  playNavSound();
+  const statusEl = document.getElementById('updateCheckStatus');
+  if (statusEl) { statusEl.innerText = 'Checking…'; statusEl.style.color = '#9CA3AF'; }
+  try {
+    const res = await fetch('/api/check-update');
+    const d = await res.json().catch(() => ({}));
+    if (!d.ok) {
+      if (statusEl) { statusEl.innerText = d.error || 'Could not check right now'; statusEl.style.color = '#F87171'; }
+      return;
+    }
+    if (d.updateAvailable) {
+      if (statusEl) { statusEl.innerText = `Update available: v${d.latestVersion} — GitHub Releases`; statusEl.style.color = '#34D399'; }
+      showToast(`Update v${d.latestVersion} available on GitHub Releases`);
+    } else {
+      if (statusEl) { statusEl.innerText = `Up to date (v${d.currentVersion || ''})`; statusEl.style.color = '#10B981'; }
+    }
+  } catch (err) {
+    if (statusEl) { statusEl.innerText = 'Offline or check failed'; statusEl.style.color = '#F87171'; }
+  }
+}
+
+async function loadWatchlist(vp, navSeq = undefined) {
   try {
     const res = await fetch('/api/watchlist');
     const data = await res.json();
+    if ((navSeq !== undefined && navSeq !== navLoadSeq) || currentTab !== 'WATCHLIST') return;
     const items = data.items || [];
     vp.innerHTML = `
       <div style="padding:34px 44px;">
@@ -204,12 +263,13 @@ function setProfileTheme(themeKey) {
   });
 }
 
-async function loadProfile(vp) {
+async function loadProfile(vp, navSeq = undefined) {
   let profilesData = { profiles: [], activeProfileId: '' };
   try {
     const pRes = await fetch('/api/profiles').catch(() => null);
     if (pRes) profilesData = await pRes.json();
   } catch (_) {}
+  if ((navSeq !== undefined && navSeq !== navLoadSeq) || currentTab !== 'PROFILE') return;
 
   const savedTheme = localStorage.getItem('streamvault_active_theme') || 'purple';
   const primaryName = getAccountDisplayName();
@@ -562,6 +622,13 @@ async function loadSettings(vp, skipFetch = false) {
                 <div style="font-size:9px;color:#9CA3AF;margin-top:1px;">Recent app activity.</div>
               </div>
               <button tabindex="0" id="btnReportProblem" class="btn tv-focusable" style="padding:2px 8px;font-size:10px;" onclick="openDiagModal()">Report a problem</button>
+            </div>
+            <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:4px;gap:8px;">
+              <div>
+                <div style="font-size:11px;font-weight:700;color:#F3F4F6;">App updates</div>
+                <div id="updateCheckStatus" style="font-size:9px;color:#9CA3AF;margin-top:1px;">Check GitHub for newer releases.</div>
+              </div>
+              <button tabindex="0" id="btnCheckUpdate" class="btn tv-focusable" style="padding:2px 8px;font-size:10px;flex-shrink:0;" onclick="checkForAppUpdate()">Check for update</button>
             </div>
 
           </div>
