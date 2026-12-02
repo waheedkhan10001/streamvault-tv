@@ -34,12 +34,12 @@ class StreamVaultDatabase(context: Context) :
         }
 
         private val ADULT_STRONG_REGEX = Regex(
-            """(?<![a-z0-9])(?:xxx|porn|porno|erotic|erotica|nsfw|brazzers|playboy|hustler|penthouse|bangbros|teams*skeet|redhat|xvideos|xnxx|onlyfans|hentai)(?![a-z0-9])|(?<![a-z0-9])18+(?![a-z0-9])"""
+            """(?<![a-z0-9])(?:xxx|porn|porno|erotic|erotica|nsfw|brazzers|playboy|hustler|penthouse|bangbros|team\s*skeet|redhat|xvideos|xnxx|onlyfans|hentai)(?![a-z0-9])|(?<![a-z0-9])18\+(?![a-z0-9])"""
         )
-        private val YOUNG_ADULT_REGEX = Regex("""youngs+adult""")
-        private val ADULT_WORD_REGEX = Regex("""adult""")
-        private val NAUGHTY_WORD_REGEX = Regex("""naughty""")
-        private val ADULT_CAT_HINT_REGEX = Regex("""(?<![a-z0-9])(?:xxx|18+|adult|porn|erotic|nsfw)(?![a-z0-9])""")
+        private val YOUNG_ADULT_REGEX = Regex("""\byoung\s+adult\b""")
+        private val ADULT_WORD_REGEX = Regex("""\badult\b""")
+        private val NAUGHTY_WORD_REGEX = Regex("""\bnaughty\b""")
+        private val ADULT_CAT_HINT_REGEX = Regex("""(?<![a-z0-9])(?:xxx|18\+|adult|porn|erotic|nsfw)(?![a-z0-9])""")
 
         fun checkIsAdult(
             cleanTitle: String,
@@ -1184,7 +1184,7 @@ class StreamVaultDatabase(context: Context) :
                 db.rawQuery("SELECT 1 FROM media_fts LIMIT 1", null).use { it.moveToFirst() }
             }.getOrDefault(false)
             if (useFts) {
-                val ftsQuery = tokens.joinToString(" ") { t -> "${t.replace(""", "")}*" }
+                val ftsQuery = tokens.joinToString(" ") { "$it*" }
                 whereClauses.add("m.dedup_key IN (SELECT dedup_key FROM media_fts WHERE search_text MATCH ?)")
                 args.add(ftsQuery)
             } else {

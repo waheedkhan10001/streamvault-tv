@@ -97,8 +97,8 @@ object ContentCertifications {
         "SG" to mapOf("G" to "G")
     )
 
-    private val PRESCHOOL_CAT_REGEX = Regex("""(?i)(?:preschool|nursery|toddler|babys*tv|cbeebies|nicks*jr|disneys*junior)""")
-    private val MATURE_GENRE_REGEX = Regex("""(?i)(?:horror|thriller|crime|war|mystery)""")
+    private val PRESCHOOL_CAT_REGEX = Regex("""(?i)\b(?:preschool|nursery|toddler|baby\s*tv|cbeebies|nick\s*jr|disney\s*junior)\b""")
+    private val MATURE_GENRE_REGEX = Regex("""(?i)\b(?:horror|thriller|crime|war|mystery)\b""")
 
     /** Maps a regional certification from 20+ TMDB regions onto a canonical all-ages rating in [KIDS_CERTIFICATIONS], or null. */
     fun normalizeAllAgesCertification(region: String, rawCert: String): String? {

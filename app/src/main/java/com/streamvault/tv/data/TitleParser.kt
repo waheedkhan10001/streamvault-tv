@@ -146,7 +146,7 @@ object TitleParser {
         "RU", "PL", "NL", "FA", "IR", "TA", "TE", "ML"
     ).map { code ->
         val lang = LANGUAGE_PREFIX_MAP[code] ?: "Unknown"
-        Regex("""(?:^s*$codes*[|-:]|[s*$codes*]||s*$codes*|)""") to lang
+        Regex("""(?:^\s*${code}\s*[\|\-:]|\[\s*${code}\s*\]|\|\s*${code}\s*\|)""") to lang
     }
 
     private val GENRE_KEYWORDS_IN_FOLDER = mapOf(
@@ -190,36 +190,36 @@ object TitleParser {
     )
 
     // Precompiled Regexes (hoisted to avoid millions of allocations during full catalog sync)
-    private val PAREN_YEAR_REGEX = Regex("""[([]s*((?:18dd|19dd|20dd))s*[)]]""")
-    private val BARE_YEAR_REGEX = Regex("""(?:^|[s._-])((?:18dd|19dd|20dd))(?=$|[s._-])""")
+    private val PAREN_YEAR_REGEX = Regex("""[\(\[]\s*((?:18\d\d|19\d\d|20\d\d))\s*[\)\]]""")
+    private val BARE_YEAR_REGEX = Regex("""(?:^|[\s._-])((?:18\d\d|19\d\d|20\d\d))(?=$|[\s._-])""")
     private val KNOWN_YEAR_TITLE_REGEX = Regex(
-        """(?i)(?:Wonders+Womans+1984|Blades+Runners+2049|Spaces+1999|1984|2012|1917|1922|2001s*:|Fahrenheits+451)"""
+        """(?i)\b(?:Wonder\s+Woman\s+1984|Blade\s+Runner\s+2049|Space\s+1999|1984|2012|1917|1922|2001\s*:|Fahrenheit\s+451)\b"""
     )
-    private val BRACKET_YEAR_REGEX = Regex("""[s*((?:18dd|19dd|20dd))s*]""")
-    private val BRACKET_TAG_REGEX = Regex("""[([^]]+)]||([^|]+)|""")
-    private val SINGLE_LEADING_PREFIX_REGEX = Regex("""^s*|?([A-Za-z]{2,10})|?s*([-:|])s*""")
+    private val BRACKET_YEAR_REGEX = Regex("""\[\s*((?:18\d\d|19\d\d|20\d\d))\s*]""")
+    private val BRACKET_TAG_REGEX = Regex("""\[([^\]]+)]|\|([^|]+)\|""")
+    private val SINGLE_LEADING_PREFIX_REGEX = Regex("""^\s*\|?([A-Za-z]{2,10})\|?\s*([-:|])\s*""")
     private val COLON_AMBIGUOUS_PREFIXES = setOf("IT", "IN", "US", "UK", "BR", "DE", "PL", "ML", "TA", "TE", "FA", "IR", "AR", "ES")
     private val QUALITY_NOISE_REGEX = Regex(
-        """(?i)(?:^|(?<=[s._-([]))(?:4K|UHD|2160p|FHD|1080p|HD|720p|480p|AV1|HEVC|x265|H.?265|x264|H.?264|HDR10+?|HDR|Dolbys*Vision|Dolbys*Atmos|Atmos|DV|DDP?5.1|AC3|DTS|BluRay|WEB-?DL|WEBRip|BRRip|DVDRip|HDCAM|CAMRip|HDTS|TSRip|CAM|MULTI-?SUBS?|ESUB|E-?SUB|SUBBED|DUBBED|DUAL[s_-]*AUDIO|MULTI[s_-]*AUDIO)(?=$|[s._-)]])"""
+        """(?i)(?:^|(?<=[\s._\-\(\[]))(?:4K|UHD|2160p|FHD|1080p|HD|720p|480p|AV1|HEVC|x265|H\.?265|x264|H\.?264|HDR10\+?|HDR|Dolby\s*Vision|Dolby\s*Atmos|Atmos|DV|DDP?5\.1|AC3|DTS|BluRay|WEB-?DL|WEBRip|BRRip|DVDRip|HDCAM|CAMRip|HDTS|TSRip|CAM|MULTI-?SUBS?|ESUB|E-?SUB|SUBBED|DUBBED|DUAL[\s_-]*AUDIO|MULTI[\s_-]*AUDIO)(?=$|[\s._\-\)\]])"""
     )
-    private val EMPTY_BRACKETS_REGEX = Regex("""(s*)|[s*]""")
-    private val TRAILING_SEP_REGEX = Regex("""s+[-:|]s*$""")
-    private val MULTI_SPACE_REGEX = Regex("""s{2,}""")
-    private val NON_ALNUM_UNICODE_REGEX = Regex("""[^p{L}p{N}]""")
+    private val EMPTY_BRACKETS_REGEX = Regex("""\(\s*\)|\[\s*]""")
+    private val TRAILING_SEP_REGEX = Regex("""\s+[-:|]\s*$""")
+    private val MULTI_SPACE_REGEX = Regex("""\s{2,}""")
+    private val NON_ALNUM_UNICODE_REGEX = Regex("""[^\p{L}\p{N}]""")
 
     private val Q_4K = Regex("""(?<![A-Z0-9])(4K|UHD|2160P)(?![A-Z0-9])""")
     private val Q_1080 = Regex("""(?<![A-Z0-9])(1080P|FHD)(?![A-Z0-9])""")
     private val Q_720 = Regex("""(?<![A-Z0-9])720P(?![A-Z0-9])""")
     private val Q_480 = Regex("""(?<![A-Z0-9])480P(?![A-Z0-9])""")
-    private val Q_HEVC = Regex("""(?<![A-Z0-9])(HEVC|X265|H.?265)(?![A-Z0-9])""")
-    private val Q_H264 = Regex("""(?<![A-Z0-9])(X264|H.?264|AVC)(?![A-Z0-9])""")
+    private val Q_HEVC = Regex("""(?<![A-Z0-9])(HEVC|X265|H\.?265)(?![A-Z0-9])""")
+    private val Q_H264 = Regex("""(?<![A-Z0-9])(X264|H\.?264|AVC)(?![A-Z0-9])""")
     private val Q_AV1 = Regex("""(?<![A-Z0-9])AV1(?![A-Z0-9])""")
-    private val Q_HDR10PLUS = Regex("""(?<![A-Z0-9])HDR10+(?![A-Z0-9])""")
+    private val Q_HDR10PLUS = Regex("""(?<![A-Z0-9])HDR10\+(?![A-Z0-9])""")
     private val Q_HDR = Regex("""(?<![A-Z0-9])(HDR10?|HDR)(?![A-Z0-9])""")
-    private val Q_DV = Regex("""(?<![A-Z0-9])(DOLBY[s_-]*VISION|DV)(?![A-Z0-9])""")
+    private val Q_DV = Regex("""(?<![A-Z0-9])(DOLBY[\s_-]*VISION|DV)(?![A-Z0-9])""")
     private val Q_ATMOS = Regex("""(?<![A-Z0-9])ATMOS(?![A-Z0-9])""")
-    private val Q_51 = Regex("""(?<![A-Z0-9])(DDP?5.1|AC3|DTS|5.1)(?![A-Z0-9])""")
-    private val Q_MULTI_AUDIO = Regex("""(?<![A-Z0-9])(DUAL[s_-]*AUDIO|MULTI[s_-]*AUDIO|DUAL)(?![A-Z0-9])""")
+    private val Q_51 = Regex("""(?<![A-Z0-9])(DDP?5\.1|AC3|DTS|5\.1)(?![A-Z0-9])""")
+    private val Q_MULTI_AUDIO = Regex("""(?<![A-Z0-9])(DUAL[\s_-]*AUDIO|MULTI[\s_-]*AUDIO|DUAL)(?![A-Z0-9])""")
 
     private val SRC_BLURAY = Regex("""(?<![A-Z0-9])(BLURAY|BLU-RAY|BDRIP|REMUX)(?![A-Z0-9])""")
     private val SRC_WEBDL = Regex("""(?<![A-Z0-9])WEB-?DL(?![A-Z0-9])""")
@@ -227,10 +227,10 @@ object TitleParser {
     private val SRC_BRRIP = Regex("""(?<![A-Z0-9])(BRRIP|DVDRIP)(?![A-Z0-9])""")
     private val SRC_CAM = Regex("""(?<![A-Z0-9])(HDCAM|CAMRIP|CAM)(?![A-Z0-9])""")
     private val SRC_TS = Regex("""(?<![A-Z0-9])(HDTS|TSRIP|TELESYNC)(?![A-Z0-9])""")
-    private val SRC_TS_BARE = Regex("""(?:^|s)TS(?=s|$|.|[|))""")
+    private val SRC_TS_BARE = Regex("""(?:^|\s)TS(?=\s|$|\.|\[|\))""")
 
-    private val SUB_MULTI = Regex("""(?<![A-Z0-9])MULTI[s-]?SUBS?(?![A-Z0-9])""")
-    private val SUB_ENGLISH = Regex("""(?<![A-Z0-9])(E-?SUBS?|ENG(LISH)?[s-]*SUBS?)(?![A-Z0-9])""")
+    private val SUB_MULTI = Regex("""(?<![A-Z0-9])MULTI[\s-]?SUBS?(?![A-Z0-9])""")
+    private val SUB_ENGLISH = Regex("""(?<![A-Z0-9])(E-?SUBS?|ENG(LISH)?[\s-]*SUBS?)(?![A-Z0-9])""")
     private val SUB_ANY = Regex("""(?<![A-Z0-9])(SUBS|SUBBED|SUBTITLED)(?![A-Z0-9])""")
 
     private fun isValidReleaseYear(year: Int): Boolean {
