@@ -72,19 +72,6 @@ async function saveActiveProfileChanges() {
 
 async function switchUserProfile(profileId) {
   playNavSound();
-  const list = (typeof profilesData !== 'undefined' && Array.isArray(profilesData.profiles) && profilesData.profiles.length)
-    ? profilesData.profiles
-    : ((appStatus && Array.isArray(appStatus.profiles)) ? appStatus.profiles : []);
-  const targetProf = list.find(p => p.id === profileId);
-  if (currentActiveProfile && currentActiveProfile.isKids && profileId !== currentActiveProfile.id && (!targetProf || !targetProf.isKids)) {
-    openParentalPinModal({
-      action: 'verify',
-      title: 'Leave Kids Mode',
-      subtitle: 'Enter Master PIN to switch to another profile',
-      onComplete: (verifiedPin) => executeSwitchUserProfile(profileId, verifiedPin)
-    });
-    return;
-  }
   await executeSwitchUserProfile(profileId, '');
 }
 
@@ -281,16 +268,6 @@ function closeDeleteProfileModal() {
 async function confirmDeleteProfile() {
   playNavSound();
   const idToDelete = currentActiveProfile.id;
-  if (currentActiveProfile && currentActiveProfile.isKids) {
-    closeDeleteProfileModal();
-    openParentalPinModal({
-      action: 'verify',
-      title: 'Delete Kids Profile',
-      subtitle: 'Enter Master PIN to delete the active Kids profile',
-      onComplete: (verifiedPin) => executeDeleteProfile(idToDelete, verifiedPin)
-    });
-    return;
-  }
   await executeDeleteProfile(idToDelete, '');
 }
 
@@ -301,8 +278,18 @@ async function executeDeleteProfile(idToDelete, pin = '') {
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ id: idToDelete, pin })
     });
-    const d = await res.json();
-    if (!d.ok && !d.success) {
+    const d = await res.json().catch(() => ({}));
+    if (!res.ok || (!d.ok && !d.success)) {
+      if ((d.requirePin || d.requireSetPin) && !pin) {
+        closeDeleteProfileModal();
+        openParentalPinModal({
+          action: 'verify',
+          title: 'Delete Kids Profile',
+          subtitle: 'Enter Master PIN to delete the active Kids profile',
+          onComplete: (verifiedPin) => executeDeleteProfile(idToDelete, verifiedPin)
+        });
+        return;
+      }
       showToast(d.error || 'Failed to delete profile');
       return;
     }
