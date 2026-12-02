@@ -589,7 +589,7 @@ class RobolectricSecurityAndContentTest {
             primaryStreamId = "ser_1"
         )
         db.upsertMediaBatch(listOf(series), markNewIfInserted = false)
-        db.upsertSeriesEpisodes(listOf(ep1, ep2))
+        db.saveSeriesEpisodes("ser_1", listOf(ep1, ep2))
 
         val saveRes = JSONObject(router.handle(
             "POST",
