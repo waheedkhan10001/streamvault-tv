@@ -219,6 +219,21 @@ class StreamVaultDatabase(context: Context) :
 
         db.execSQL(
             """
+            CREATE TABLE IF NOT EXISTS profile_episode_state (
+                profile_id TEXT NOT NULL,
+                episode_id TEXT NOT NULL,
+                resume_position_ms INTEGER DEFAULT 0,
+                is_watched INTEGER DEFAULT 0,
+                duration_secs INTEGER DEFAULT 0,
+                updated_at INTEGER NOT NULL,
+                PRIMARY KEY (profile_id, episode_id)
+            )
+            """.trimIndent()
+        )
+        db.execSQL("CREATE INDEX IF NOT EXISTS idx_pes_prof ON profile_episode_state(profile_id)")
+
+        db.execSQL(
+            """
             CREATE TABLE IF NOT EXISTS kids_parent_allowlist (
                 dedup_key TEXT PRIMARY KEY,
                 added_at INTEGER NOT NULL
@@ -1912,7 +1927,7 @@ class StreamVaultDatabase(context: Context) :
             return false
         }
         val db = writableDatabase
-        val finished = explicitWatched ?: (durationMs > 60_000L && positionMs.toDouble() / durationMs.toDouble() >= 0.90)
+        val finished = explicitWatched ?: (durationMs > 60_000L && positionMs.toDouble() / durationMs.toDouble() >= 0.92)
         val now = System.currentTimeMillis()
 
         if (profileId.isNotBlank()) {
@@ -2087,22 +2102,39 @@ class StreamVaultDatabase(context: Context) :
         return list
     }
 
-    fun saveEpisodeProgress(episodeId: String, positionMs: Long, durationMs: Long, profileId: String = "") {
+    data class EpisodeProgressInfo(
+        val episodeId: String,
+        val resumePositionMs: Long,
+        val durationSecs: Int,
+        val isWatched: Boolean,
+        val updatedAt: Long
+    )
+
+    fun saveEpisodeProgress(
+        episodeId: String,
+        positionMs: Long,
+        durationMs: Long,
+        profileId: String = "",
+        explicitWatched: Boolean? = null
+    ) {
+        if (episodeId.isBlank()) return
         val db = writableDatabase
-        val finished = durationMs > 60_000L && positionMs.toDouble() / durationMs.toDouble() >= 0.90
+        val finished = explicitWatched ?: (durationMs > 60_000L && positionMs.toDouble() / durationMs.toDouble() >= 0.92)
         val now = System.currentTimeMillis()
 
         if (profileId.isNotBlank()) {
             val cv = ContentValues().apply {
                 put("resume_position_ms", if (finished) 0L else positionMs)
-                put("duration_secs", (durationMs / 1000).toInt())
-                if (finished) put("is_watched", 1)
+                if (durationMs > 0L) put("duration_secs", (durationMs / 1000).toInt())
+                if (explicitWatched != null) put("is_watched", if (explicitWatched) 1 else 0)
+                else if (finished) put("is_watched", 1)
                 put("updated_at", now)
             }
             val rows = db.update("profile_episode_state", cv, "profile_id = ? AND episode_id = ?", arrayOf(profileId, episodeId))
             if (rows == 0) {
                 cv.put("profile_id", profileId)
                 cv.put("episode_id", episodeId)
+                if (!cv.containsKey("duration_secs")) cv.put("duration_secs", 0)
                 cv.put("is_watched", if (finished) 1 else 0)
                 db.insert("profile_episode_state", null, cv)
             }
@@ -2110,9 +2142,58 @@ class StreamVaultDatabase(context: Context) :
 
         val cv = ContentValues().apply {
             put("resume_position_ms", if (finished) 0L else positionMs)
-            if (finished) put("is_watched", 1)
+            if (explicitWatched != null) put("is_watched", if (explicitWatched) 1 else 0)
+            else if (finished) put("is_watched", 1)
         }
         db.update("series_episodes", cv, "episode_id = ?", arrayOf(episodeId))
+    }
+
+    fun getEpisodeProgressMap(episodeIds: List<String>, profileId: String = ""): Map<String, EpisodeProgressInfo> {
+        val cleanIds = episodeIds.filter { it.isNotBlank() }.distinct()
+        if (cleanIds.isEmpty()) return emptyMap()
+        val result = linkedMapOf<String, EpisodeProgressInfo>()
+        val db = readableDatabase
+        cleanIds.chunked(250).forEach { chunk ->
+            val ph = chunk.joinToString(",") { "?" }
+            db.rawQuery(
+                "SELECT episode_id, resume_position_ms, duration_secs, is_watched FROM series_episodes WHERE episode_id IN ($ph)",
+                chunk.toTypedArray()
+            ).use { c ->
+                while (c.moveToNext()) {
+                    val id = c.getString(0)
+                    result[id] = EpisodeProgressInfo(id, c.getLong(1), c.getInt(2), c.getInt(3) == 1, 0L)
+                }
+            }
+            if (profileId.isNotBlank()) {
+                val args = arrayOf(profileId) + chunk.toTypedArray()
+                db.rawQuery(
+                    "SELECT episode_id, resume_position_ms, duration_secs, is_watched, updated_at FROM profile_episode_state WHERE profile_id = ? AND episode_id IN ($ph)",
+                    args
+                ).use { c ->
+                    while (c.moveToNext()) {
+                        val id = c.getString(0)
+                        val prev = result[id]
+                        result[id] = EpisodeProgressInfo(
+                            episodeId = id,
+                            resumePositionMs = c.getLong(1),
+                            durationSecs = c.getInt(2).takeIf { it > 0 } ?: (prev?.durationSecs ?: 0),
+                            isWatched = c.getInt(3) == 1,
+                            updatedAt = c.getLong(4)
+                        )
+                    }
+                }
+            }
+        }
+        return result
+    }
+
+    fun getLastWatchedEpisodeId(episodeIds: List<String>, profileId: String = ""): String? {
+        if (episodeIds.isEmpty() || profileId.isBlank()) return null
+        val map = getEpisodeProgressMap(episodeIds, profileId)
+        return map.values
+            .filter { it.updatedAt > 0L }
+            .maxByOrNull { it.updatedAt }
+            ?.episodeId
     }
 
     // Live TV Channels

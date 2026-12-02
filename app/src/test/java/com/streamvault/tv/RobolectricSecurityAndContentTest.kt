@@ -576,6 +576,47 @@ class RobolectricSecurityAndContentTest {
         assertTrue("TMDB id alone must not satisfy ONLINE_AVAILABLE", onlineSubsHits.isEmpty())
     }
 
+    @Test
+    fun testPerEpisodeProgressProfileLangAndSubtitleOffsetPersistence() {
+        val router = makeRouter()
+        val auth = "Bearer tok_test"
+        val pId = JSONObject(router.handle("GET", "/api/profiles", "", auth)).getString("activeProfileId")
+
+        val ep1 = com.streamvault.tv.data.SeriesEpisode("ep_1", "ser_1", 1, 1, "Pilot", "", 1800, "mkv", "", 100L)
+        val ep2 = com.streamvault.tv.data.SeriesEpisode("ep_2", "ser_1", 1, 2, "Second", "", 1800, "mkv", "", 200L)
+        val series = createTestMediaItem("ser_show", "Show", "TV-G", false).copy(
+            mediaType = com.streamvault.tv.data.MediaType.SERIES,
+            primaryStreamId = "ser_1"
+        )
+        db.upsertMediaBatch(listOf(series), markNewIfInserted = false)
+        db.upsertSeriesEpisodes(listOf(ep1, ep2))
+
+        val saveRes = JSONObject(router.handle(
+            "POST",
+            "/api/progress",
+            """{"dedupKey":"ser_show","episodeId":"ep_2","positionMs":45000,"durationMs":1800000}""",
+            auth
+        ))
+        assertTrue(saveRes.optBoolean("ok", false))
+        val det = JSONObject(router.handle("GET", "/api/detail?dedupKey=ser_show", "", auth))
+        val detItem = det.getJSONObject("item")
+        assertEquals("ep_2", detItem.optString("lastEpisodeId"))
+        assertEquals(45000L, detItem.getJSONObject("episodeProgress").getJSONObject("ep_2").getLong("resumePositionMs"))
+
+        // 92% marks watched
+        router.handle("POST", "/api/progress", """{"dedupKey":"ser_show","episodeId":"ep_2","positionMs":1660000,"durationMs":1800000}""", auth)
+        assertTrue(db.getEpisodeProgressMap(listOf("ep_2"), pId)["ep_2"]!!.isWatched)
+
+        // Per-profile audio/sub prefs & subtitle offset
+        router.handle("POST", "/api/profiles/update", """{"id":"$pId","preferredAudioLang":"ur","preferredSubLang":"en","subtitlesDisabled":false}""", auth)
+        assertEquals("ur", prefs.getProfilePreferredAudioLang(pId))
+        assertEquals("en", prefs.getProfilePreferredSubLang(pId))
+
+        prefs.setSubtitleOffsetMs("ser_show::ep_2", -1500L)
+        assertEquals(-1500L, prefs.getSubtitleOffsetMs("ser_show::ep_2"))
+        router.shutdown()
+    }
+
     // =========================================================================
     // Helper Methods
     // =========================================================================

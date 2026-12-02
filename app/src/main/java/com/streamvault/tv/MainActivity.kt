@@ -36,8 +36,12 @@ import androidx.media3.common.util.UnstableApi
 import androidx.media3.datasource.DefaultDataSource
 import androidx.media3.datasource.DefaultHttpDataSource
 import androidx.media3.extractor.DefaultExtractorsFactory
+import androidx.media3.exoplayer.DefaultLoadControl
 import androidx.media3.exoplayer.ExoPlayer
 import androidx.media3.exoplayer.source.DefaultMediaSourceFactory
+import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
+import kotlinx.coroutines.coroutineScope
 import androidx.media3.ui.PlayerView
 import androidx.media3.ui.CaptionStyleCompat
 import android.util.TypedValue
@@ -62,7 +66,10 @@ class MainActivity : Activity() {
         val trackIndex: Int,
         val label: String,
         val isSelected: Boolean,
-        val isOff: Boolean = false
+        val isOff: Boolean = false,
+        val langCode: String = "",
+        val offsetDeltaMs: Long = 0L,
+        val isOffsetReset: Boolean = false
     )
 
     // Native ExoPlayer Overlay for 4K MKV/TS Hardware Accelerated Playback
@@ -94,7 +101,25 @@ class MainActivity : Activity() {
     private var isPlayingVideo = false
     @Volatile private var currentPlaybackRestricted = false
     private var currentDedupKey: String = ""
+    private var currentEpisodeId: String = ""
+    private var currentOriginalStreamUrl: String = ""
+    private var currentStreamTitle: String = ""
+    private var currentContainerExt: String = ""
     private var currentExpectedDurationMs: Long = 0L
+    private var currentFailoverQueue: MutableList<Pair<String, String>> = mutableListOf()
+    private var retriedFreshResolve: Boolean = false
+    private var lateSubThread: Thread? = null
+    private var activeOnlineSubtitleTracks: List<com.streamvault.tv.data.SubtitleTrackItem> = emptyList()
+    private var activeOnlineSubtitleConfigs: List<MediaItem.SubtitleConfiguration> = emptyList()
+    private var upNextOverlay: LinearLayout? = null
+    private var upNextTitleView: TextView? = null
+    private var upNextTimerView: TextView? = null
+    private var queuedNextUrl: String = ""
+    private var queuedNextTitle: String = ""
+    private var queuedNextEpisodeId: String = ""
+    private var queuedNextExt: String = "mkv"
+    private var upNextCountdownSec: Int = 0
+    private var isUpNextVisible: Boolean = false
     private val localAssetUrl = "file:///android_asset/tv-ui.html"
     private var resolveStreamThread: Thread? = null
     private val playbackSessionCounter = java.util.concurrent.atomic.AtomicLong(0L)
@@ -111,6 +136,28 @@ class MainActivity : Activity() {
     private val osdHandler = Handler(Looper.getMainLooper())
     private val progressHandler = Handler(Looper.getMainLooper())
     private val indicatorHandler = Handler(Looper.getMainLooper())
+
+    private val stallWatchdogRunnable = Runnable {
+        if (isPlayingVideo && exoPlayer != null) {
+            triggerStreamRecoveryOrFailover(
+                reason = "BUFFER_STALL",
+                resumePosMs = exoPlayer?.currentPosition?.coerceAtLeast(0L) ?: 0L
+            )
+        }
+    }
+
+    private val upNextTickRunnable = object : Runnable {
+        override fun run() {
+            if (!isUpNextVisible || !isPlayingVideo) return
+            if (upNextCountdownSec <= 0) {
+                playQueuedNextEpisode()
+                return
+            }
+            upNextTimerView?.text = "Next episode in ${upNextCountdownSec}s  •  OK: Play Now  •  Back: Cancel"
+            upNextCountdownSec--
+            progressHandler.postDelayed(this, 1000L)
+        }
+    }
 
     private val hideOsdRunnable = Runnable {
         playerOverlay?.animate()?.alpha(0f)?.setDuration(220)?.withEndAction {
@@ -137,7 +184,9 @@ class MainActivity : Activity() {
                     val pos = exoPlayer?.currentPosition ?: 0L
                     val dur = if ((exoPlayer?.duration ?: 0L) > 0L) exoPlayer!!.duration else currentExpectedDurationMs
                     if (pos > 5000L && currentDedupKey.isNotEmpty()) {
-                        val js = "if(window.recordPlaybackProgress){ window.recordPlaybackProgress('$currentDedupKey', $pos, $dur); }"
+                        val keyLit = org.json.JSONObject.quote(currentDedupKey)
+                        val epLit = org.json.JSONObject.quote(currentEpisodeId)
+                        val js = "if(window.recordPlaybackProgress){ window.recordPlaybackProgress($keyLit, $pos, $dur, $epLit); }"
                         webView.evaluateJavascript(js, null)
                     }
                 }
@@ -162,6 +211,23 @@ class MainActivity : Activity() {
         @JavascriptInterface
         fun playStream(streamUrl: String, title: String, startMs: Long, dedupKey: String) {
             playStream(streamUrl, title, startMs, dedupKey, 0L, "")
+        }
+
+        @JavascriptInterface
+        fun setPlaybackEpisode(episodeId: String) {
+            activity.runOnUiThread {
+                activity.currentEpisodeId = episodeId.trim()
+            }
+        }
+
+        @JavascriptInterface
+        fun setNextEpisode(nextUrl: String, nextTitle: String, nextEpisodeId: String, nextExt: String) {
+            activity.runOnUiThread {
+                activity.queuedNextUrl = nextUrl.trim()
+                activity.queuedNextTitle = nextTitle.trim()
+                activity.queuedNextEpisodeId = nextEpisodeId.trim()
+                activity.queuedNextExt = nextExt.trim().ifBlank { "mkv" }
+            }
         }
 
         @JavascriptInterface
@@ -262,7 +328,7 @@ class MainActivity : Activity() {
     @SuppressLint("SetJavaScriptEnabled")
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
-        window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+        // Keep screen on only while video is actively playing (#26)
 
         try {
             val isDebuggable = (applicationInfo.flags and android.content.pm.ApplicationInfo.FLAG_DEBUGGABLE) != 0
@@ -650,6 +716,47 @@ class MainActivity : Activity() {
 
         playerOverlay?.addView(bottomGradient)
 
+        upNextOverlay = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            val bg = GradientDrawable().apply {
+                shape = GradientDrawable.RECTANGLE
+                setColor(Color.parseColor("#F5100C1F"))
+                setStroke((2f * density).toInt(), Color.parseColor("#8B5CF6"))
+                cornerRadius = 14 * density
+            }
+            background = bg
+            setPadding((22 * density).toInt(), (16 * density).toInt(), (22 * density).toInt(), (16 * density).toInt())
+            visibility = View.GONE
+            layoutParams = FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT
+            ).apply {
+                gravity = Gravity.END or Gravity.BOTTOM
+                marginEnd = (44 * density).toInt()
+                bottomMargin = (96 * density).toInt()
+            }
+        }
+        val upNextLabel = TextView(this).apply {
+            text = "UP NEXT"
+            setTextColor(Color.parseColor("#A78BFA"))
+            textSize = 11f
+            typeface = Typeface.DEFAULT_BOLD
+        }
+        upNextTitleView = TextView(this).apply {
+            setTextColor(Color.WHITE)
+            textSize = 16f
+            typeface = Typeface.DEFAULT_BOLD
+            setPadding(0, (4 * density).toInt(), 0, (4 * density).toInt())
+        }
+        upNextTimerView = TextView(this).apply {
+            setTextColor(Color.parseColor("#D1D5DB"))
+            textSize = 12f
+        }
+        upNextOverlay?.addView(upNextLabel)
+        upNextOverlay?.addView(upNextTitleView)
+        upNextOverlay?.addView(upNextTimerView)
+        hudOverlay?.addView(upNextOverlay)
+
         rootLayout.addView(playerView)
         rootLayout.addView(playerOverlay)
         rootLayout.addView(hudOverlay)
@@ -765,7 +872,8 @@ class MainActivity : Activity() {
                 for (tIdx in 0 until group.length) {
                     val format = group.getTrackFormat(tIdx)
                     val isSel = group.isTrackSelected(tIdx)
-                    val lang = format.language?.uppercase() ?: "AUDIO"
+                    val rawLang = format.language.orEmpty()
+                    val lang = rawLang.uppercase().ifBlank { "AUDIO" }
                     val channels = when (format.channelCount) {
                         6 -> "5.1 Surround"
                         8 -> "7.1 Surround"
@@ -777,7 +885,7 @@ class MainActivity : Activity() {
                     val extra = listOf(codec, channels).filter { it.isNotBlank() }.joinToString(" • ")
                     val label = if (format.label.isNullOrBlank()) "$lang ($extra)" else "${format.label} ($extra)"
 
-                    aList.add(StreamTrack(gIdx, tIdx, label, isSel))
+                    aList.add(StreamTrack(gIdx, tIdx, label, isSel, langCode = rawLang))
                     if (isSel) audioCursorIdx = aIdx
                     aIdx++
                 }
@@ -786,10 +894,11 @@ class MainActivity : Activity() {
                     val format = group.getTrackFormat(tIdx)
                     val isSel = group.isTrackSelected(tIdx)
                     if (isSel) anySubSelected = true
-                    val lang = format.language?.uppercase() ?: "SUB ${sIdx + 1}"
+                    val rawLang = format.language.orEmpty()
+                    val lang = rawLang.uppercase().ifBlank { "SUB ${sIdx + 1}" }
                     val label = if (format.label.isNullOrBlank()) lang else "${format.label} ($lang)"
 
-                    sList.add(StreamTrack(gIdx, tIdx, label, isSel))
+                    sList.add(StreamTrack(gIdx, tIdx, label, isSel, langCode = rawLang))
                     if (isSel) subCursorIdx = sIdx + 1
                     sIdx++
                 }
@@ -798,6 +907,16 @@ class MainActivity : Activity() {
 
         sList.add(0, StreamTrack(-1, -1, "Off (Disable)", !anySubSelected, isOff = true))
         if (!anySubSelected) subCursorIdx = 0
+
+        if (!currentDedupKey.startsWith("live:") && activeOnlineSubtitleTracks.isNotEmpty()) {
+            val curOffMs = prefs.getSubtitleOffsetMs(subtitleOffsetPrefKey())
+            val offSecStr = String.format(java.util.Locale.US, "%+.1fs", curOffMs / 1000.0)
+            sList.add(StreamTrack(-1, -1, "Sync: Earlier -0.5s ($offSecStr)", false, offsetDeltaMs = -500L))
+            sList.add(StreamTrack(-1, -1, "Sync: Later +0.5s ($offSecStr)", false, offsetDeltaMs = 500L))
+            if (curOffMs != 0L) {
+                sList.add(StreamTrack(-1, -1, "Sync: Reset Offset (0.0s)", false, isOffsetReset = true))
+            }
+        }
 
         if (aList.isEmpty()) {
             aList.add(StreamTrack(-1, -1, "Default Audio Track", true))
@@ -893,6 +1012,7 @@ class MainActivity : Activity() {
         val player = exoPlayer ?: return
         val tracks = player.currentTracks
 
+        val activeProfId = prefs.getActiveProfileId()
         if (audioSubActiveColumn == 0 && audioCursorIdx in audioTracksList.indices) {
             val item = audioTracksList[audioCursorIdx]
             if (item.groupIndex in 0 until tracks.groups.size) {
@@ -901,16 +1021,25 @@ class MainActivity : Activity() {
                     .buildUpon()
                     .setOverrideForType(TrackSelectionOverride(group.mediaTrackGroup, item.trackIndex))
                     .build()
+                if (item.langCode.isNotBlank()) prefs.setProfilePreferredAudioLang(activeProfId, item.langCode)
                 flashCenterIndicator("Audio: ${item.label.substringBefore(" (")}")
             }
         } else if (audioSubActiveColumn == 1 && subCursorIdx in subtitleTracksList.indices) {
             val item = subtitleTracksList[subCursorIdx]
-            if (item.isOff) {
+            if (item.offsetDeltaMs != 0L || item.isOffsetReset) {
+                val key = subtitleOffsetPrefKey()
+                val newOff = if (item.isOffsetReset) 0L else prefs.getSubtitleOffsetMs(key) + item.offsetDeltaMs
+                prefs.setSubtitleOffsetMs(key, newOff)
+                val secStr = String.format(java.util.Locale.US, "%+.1fs", newOff / 1000.0)
+                flashCenterIndicator("Subtitle Sync: $secStr")
+                reloadOnlineSubtitlesWithOffset(newOff)
+            } else if (item.isOff) {
                 player.trackSelectionParameters = player.trackSelectionParameters
                     .buildUpon()
                     .clearOverridesOfType(C.TRACK_TYPE_TEXT)
                     .setTrackTypeDisabled(C.TRACK_TYPE_TEXT, true)
                     .build()
+                prefs.setProfileSubtitlesDisabled(activeProfId, true)
                 flashCenterIndicator("Subtitles: Off")
             } else if (item.groupIndex in 0 until tracks.groups.size) {
                 val group = tracks.groups[item.groupIndex]
@@ -919,6 +1048,8 @@ class MainActivity : Activity() {
                     .setTrackTypeDisabled(C.TRACK_TYPE_TEXT, false)
                     .setOverrideForType(TrackSelectionOverride(group.mediaTrackGroup, item.trackIndex))
                     .build()
+                prefs.setProfileSubtitlesDisabled(activeProfId, false)
+                if (item.langCode.isNotBlank()) prefs.setProfilePreferredSubLang(activeProfId, item.langCode)
                 flashCenterIndicator("Subtitles: ${item.label.substringBefore(" (")}")
             }
         }
@@ -933,53 +1064,221 @@ class MainActivity : Activity() {
      * Up to three languages (English, Urdu, Hindi, Arabic in that order of preference). The result is remembered on the TV,
      * so Resume and replays need no network at all. Returns an empty list when nothing is found: playback never waits long.
      */
-    private fun loadOnlineSubtitleConfigs(dedupKey: String, title: String): List<MediaItem.SubtitleConfiguration> {
-        if (dedupKey.startsWith("live:")) return emptyList()
-        val item = runCatching { db.getItemByDedupKey(dedupKey) }.getOrNull() ?: return emptyList()
+    private fun subtitleOffsetPrefKey(): String {
+        val ep = currentEpisodeId.trim()
+        return if (ep.isNotBlank()) "${currentDedupKey}::$ep" else currentDedupKey
+    }
+
+    private fun updateKeepScreenOn(playing: Boolean) {
+        if (playing) {
+            window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+        } else {
+            window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+        }
+        playerView?.keepScreenOn = playing
+    }
+
+    private fun hideUpNextOverlay() {
+        isUpNextVisible = false
+        progressHandler.removeCallbacks(upNextTickRunnable)
+        upNextOverlay?.visibility = View.GONE
+    }
+
+    private fun playQueuedNextEpisode() {
+        val nextUrl = queuedNextUrl
+        val nextTitle = queuedNextTitle.ifBlank { currentStreamTitle }
+        val nextEpId = queuedNextEpisodeId
+        val nextExt = queuedNextExt.ifBlank { "mkv" }
+        val seriesKey = currentDedupKey
+        hideUpNextOverlay()
+        if (nextUrl.isBlank()) {
+            exitNativePlayer()
+            return
+        }
+        queuedNextUrl = ""
+        queuedNextTitle = ""
+        queuedNextEpisodeId = ""
+        currentEpisodeId = nextEpId
+        startNativeExoPlayer(nextUrl, nextTitle, 0L, seriesKey, 0L, nextExt)
+    }
+
+    private fun reloadOnlineSubtitlesWithOffset(offsetMs: Long) {
+        val sessionId = activePlaybackSessionId
+        val tracks = activeOnlineSubtitleTracks
+        if (tracks.isEmpty()) return
+        thread(name = "sv-sub-offset") {
+            val rebuilt = runCatching {
+                kotlinx.coroutines.runBlocking {
+                    kotlinx.coroutines.withTimeoutOrNull(4000L) {
+                        buildSubtitleConfigurations(tracks, offsetMs)
+                    }
+                }
+            }.getOrNull() ?: return@thread
+            if (rebuilt.isEmpty() || activePlaybackSessionId != sessionId) return@thread
+            runOnUiThread {
+                attachSubtitlesToActivePlayer(rebuilt, sessionId)
+            }
+        }
+    }
+
+    private suspend fun buildSubtitleConfigurations(
+        tracks: List<com.streamvault.tv.data.SubtitleTrackItem>,
+        offsetMs: Long
+    ): List<MediaItem.SubtitleConfiguration> = coroutineScope {
+        tracks.mapIndexed { idx, t ->
+            async {
+                val f = subtitleService.downloadAndPrepareSubtitleFile(t, offsetMs) ?: return@async null
+                MediaItem.SubtitleConfiguration.Builder(Uri.fromFile(f))
+                    .setMimeType(if (t.format.equals("vtt", true)) MimeTypes.TEXT_VTT else MimeTypes.APPLICATION_SUBRIP)
+                    .setLanguage(t.languageCode)
+                    .setLabel(t.languageName)
+                    .setSelectionFlags(if (idx == 0) C.SELECTION_FLAG_DEFAULT else 0)
+                    .build()
+            }
+        }.awaitAll().filterNotNull()
+    }
+
+    private fun resolveSubtitleTrackList(dedupKey: String, title: String, episodeId: String): Pair<List<com.streamvault.tv.data.SubtitleTrackItem>, Long> {
+        if (dedupKey.startsWith("live:")) return emptyList<com.streamvault.tv.data.SubtitleTrackItem>() to 0L
+        val item = runCatching { db.getItemByDedupKey(dedupKey) }.getOrNull() ?: return emptyList<com.streamvault.tv.data.SubtitleTrackItem>() to 0L
         val sxe = Regex("""\bS(\d+)\s*E(\d+)\b""").find(title)
         val season = sxe?.groupValues?.get(1)?.toIntOrNull()
         val episode = sxe?.groupValues?.get(2)?.toIntOrNull()
-        if (item.mediaType == com.streamvault.tv.data.MediaType.SERIES && (season == null || episode == null)) return emptyList()
-        val cacheFile = java.io.File(cacheDir, "subs_${dedupKey.replace(Regex("[^a-zA-Z0-9_-]"), "_")}_${season ?: 0}_${episode ?: 0}.json")
-        return runCatching {
+        if (item.mediaType == com.streamvault.tv.data.MediaType.SERIES && (season == null || episode == null)) {
+            return emptyList<com.streamvault.tv.data.SubtitleTrackItem>() to 0L
+        }
+        val activeProfId = prefs.getActiveProfileId()
+        val profSubLang = prefs.getProfilePreferredSubLang(activeProfId)
+        val baseLangs = prefs.loadCredentials().preferredSubtitleLanguages.ifEmpty { listOf("en", "ur", "hi", "ar") }
+        val prefLangs = if (profSubLang.isNotBlank()) (listOf(profSubLang) + baseLangs).distinct() else baseLangs
+        val cacheKey = "${dedupKey}_${season ?: 0}_${episode ?: 0}".replace(Regex("""[^a-zA-Z0-9_-]"""), "_")
+        val cacheFile = java.io.File(cacheDir, "subs_${cacheKey}.json")
+        val offsetKey = if (episodeId.isNotBlank()) "${dedupKey}::$episodeId" else dedupKey
+        val offsetMs = prefs.getSubtitleOffsetMs(offsetKey)
+
+        val tracks = runCatching {
             kotlinx.coroutines.runBlocking {
-                kotlinx.coroutines.withTimeoutOrNull(9000L) {
-                    var tracks: List<com.streamvault.tv.data.SubtitleTrackItem> = emptyList()
-                    if (cacheFile.exists() && cacheFile.length() > 2) {
-                        val arr = org.json.JSONArray(cacheFile.readText())
-                        tracks = (0 until arr.length()).map { i ->
-                            val o = arr.getJSONObject(i)
-                            com.streamvault.tv.data.SubtitleTrackItem(o.getString("id"), o.getString("name"), o.getString("lang"), o.getString("name"), false, o.getString("url"), o.optString("format", "srt"))
-                        }
-                    } else {
-                        // Only titles with no TMDB/IMDb id at all: look the title up once, accept an exact match only
-                        var useTmdbId = item.tmdbId
-                        if (useTmdbId <= 0 && item.imdbId.isBlank()) {
-                            useTmdbId = subtitleService.resolveTmdbIdByTitle(
-                                prefs.getCloudSyncBaseUrl(), prefs.getAuthToken().orEmpty(),
-                                item.cleanTitle, item.year, item.mediaType == com.streamvault.tv.data.MediaType.SERIES)
-                        }
-                        val found = subtitleService.searchOnlineSubtitles(useTmdbId, item.imdbId, season, episode, listOf("en", "ur", "hi", "ar"))
-                        com.streamvault.tv.data.DiagLog.add("Subtitles: ${found.size} found online for \"${item.cleanTitle}\"" + (if (item.tmdbId <= 0 && item.imdbId.isBlank()) " (looked up by title)" else ""))
-                        tracks = listOf("en", "ur", "hi", "ar").mapNotNull { l -> found.firstOrNull { it.languageCode == l } }.take(3)
-                        if (tracks.isNotEmpty()) {
-                            val arr = org.json.JSONArray()
-                            tracks.forEach { t -> arr.put(org.json.JSONObject().put("id", t.id).put("name", t.languageName).put("lang", t.languageCode).put("url", t.downloadUrl).put("format", t.format)) }
-                            cacheFile.writeText(arr.toString())
-                        }
+                if (cacheFile.exists() && cacheFile.length() > 2) {
+                    val arr = org.json.JSONArray(cacheFile.readText())
+                    (0 until arr.length()).map { i ->
+                        val o = arr.getJSONObject(i)
+                        com.streamvault.tv.data.SubtitleTrackItem(
+                            id = o.getString("id"),
+                            label = o.getString("name"),
+                            languageCode = o.getString("lang"),
+                            languageName = o.getString("name"),
+                            isEmbedded = false,
+                            downloadUrl = o.getString("url"),
+                            format = o.optString("format", "srt"),
+                            releaseName = o.optString("releaseName", ""),
+                            isHearingImpaired = o.optBoolean("isHi", false),
+                            downloadCount = o.optInt("downloads", 0)
+                        )
                     }
-                    tracks.mapIndexedNotNull { i, t ->
-                        val f = subtitleService.downloadAndPrepareSubtitleFile(t) ?: return@mapIndexedNotNull null
-                        MediaItem.SubtitleConfiguration.Builder(Uri.fromFile(f))
-                            .setMimeType(if (t.format.equals("vtt", true)) MimeTypes.TEXT_VTT else MimeTypes.APPLICATION_SUBRIP)
-                            .setLanguage(t.languageCode)
-                            .setLabel(t.languageName)
-                            .setSelectionFlags(if (i == 0) C.SELECTION_FLAG_DEFAULT else 0)
-                            .build()
+                } else {
+                    var useTmdbId = item.tmdbId
+                    if (useTmdbId <= 0 && item.imdbId.isBlank()) {
+                        useTmdbId = subtitleService.resolveTmdbIdByTitle(
+                            prefs.getCloudSyncBaseUrl(), prefs.getAuthToken().orEmpty(),
+                            item.cleanTitle, item.year, item.mediaType == com.streamvault.tv.data.MediaType.SERIES
+                        )
                     }
-                } ?: emptyList()
+                    val found = subtitleService.searchOnlineSubtitles(
+                        useTmdbId, item.imdbId, season, episode, prefLangs, releaseHint = title
+                    )
+                    com.streamvault.tv.data.DiagLog.add(
+                        "Subtitles: ${found.size} found online for \"${item.cleanTitle}\"" +
+                            (if (item.tmdbId <= 0 && item.imdbId.isBlank()) " (looked up by title)" else "")
+                    )
+                    val top = prefLangs.mapNotNull { l -> found.firstOrNull { it.languageCode == l } }.take(3)
+                    if (top.isNotEmpty()) {
+                        val arr = org.json.JSONArray()
+                        top.forEach { t ->
+                            arr.put(org.json.JSONObject().apply {
+                                put("id", t.id)
+                                put("name", t.languageName)
+                                put("lang", t.languageCode)
+                                put("url", t.downloadUrl)
+                                put("format", t.format)
+                                put("releaseName", t.releaseName)
+                                put("isHi", t.isHearingImpaired)
+                                put("downloads", t.downloadCount)
+                            })
+                        }
+                        cacheFile.writeText(arr.toString())
+                    }
+                    top
+                }
             }
         }.getOrDefault(emptyList())
+        return tracks to offsetMs
+    }
+
+    private fun attachSubtitlesToActivePlayer(configs: List<MediaItem.SubtitleConfiguration>, sessionId: Long) {
+        if (!isPlayingVideo || activePlaybackSessionId != sessionId) return
+        val player = exoPlayer ?: return
+        if (configs.isEmpty()) return
+        val currentUri = player.currentMediaItem?.localConfiguration?.uri ?: return
+        activeOnlineSubtitleConfigs = configs
+        val pos = player.currentPosition.coerceAtLeast(0L)
+        val wasPlaying = player.playWhenReady
+        val updated = MediaItem.Builder()
+            .setUri(currentUri)
+            .setSubtitleConfigurations(configs)
+            .apply {
+                player.currentMediaItem?.localConfiguration?.mimeType?.let { setMimeType(it) }
+            }
+            .build()
+        player.setMediaItem(updated, pos)
+        player.prepare()
+        player.playWhenReady = wasPlaying
+        flashCenterIndicator("Subtitles Loaded")
+    }
+
+    private fun triggerStreamRecoveryOrFailover(reason: String, resumePosMs: Long) {
+        val sessionId = activePlaybackSessionId
+        progressHandler.removeCallbacks(stallWatchdogRunnable)
+        if (!isPlayingVideo) return
+        if (!retriedFreshResolve && currentOriginalStreamUrl.isNotBlank()) {
+            retriedFreshResolve = true
+            flashCenterIndicator("Reconnecting stream...")
+            prepareAndStartResolvedStream(
+                sessionId = sessionId,
+                url = currentOriginalStreamUrl,
+                title = currentStreamTitle,
+                startMs = resumePosMs,
+                dedupKey = currentDedupKey,
+                containerExt = currentContainerExt,
+                isRecoveryRetry = true
+            )
+            return
+        }
+        if (currentFailoverQueue.isNotEmpty()) {
+            val (nextStreamId, nextExt) = currentFailoverQueue.removeAt(0)
+            val creds = prefs.loadCredentials()
+            if (creds.isConfigured && nextStreamId.isNotBlank()) {
+                val base = creds.normalizedServerUrl
+                val kind = if (currentDedupKey.startsWith("live:")) "live" else "movie"
+                val cleanExt = nextExt.ifBlank { "mp4" }
+                val nextUrl = "$base/$kind/${creds.username}/${creds.password}/$nextStreamId.$cleanExt"
+                currentOriginalStreamUrl = nextUrl
+                currentContainerExt = cleanExt
+                retriedFreshResolve = false
+                flashCenterIndicator("Switching to backup stream...")
+                prepareAndStartResolvedStream(
+                    sessionId = sessionId,
+                    url = nextUrl,
+                    title = currentStreamTitle,
+                    startMs = resumePosMs,
+                    dedupKey = currentDedupKey,
+                    containerExt = cleanExt,
+                    isRecoveryRetry = true
+                )
+                return
+            }
+        }
+        com.streamvault.tv.data.DiagLog.add("Playback error $reason on ${if (currentDedupKey.startsWith("live:")) "a live channel" else "a title"}")
+        flashCenterIndicator("Stream unavailable ($reason)")
     }
 
     private fun startNativeExoPlayer(url: String, title: String, startMs: Long, dedupKey: String, expectedDurationMs: Long = 0L, containerExt: String = "") {
@@ -987,12 +1286,35 @@ class MainActivity : Activity() {
         activePlaybackSessionId = sessionId
         resolveStreamThread?.interrupt()
         resolveStreamThread = null
+        lateSubThread?.interrupt()
+        lateSubThread = null
+        progressHandler.removeCallbacks(stallWatchdogRunnable)
+        hideUpNextOverlay()
 
         isPlayingVideo = true
         prefs.isPlaybackActive.set(true)
         currentDedupKey = dedupKey
+        currentOriginalStreamUrl = url
+        currentStreamTitle = title
+        currentContainerExt = containerExt
         currentExpectedDurationMs = expectedDurationMs
+        retriedFreshResolve = false
+        activeOnlineSubtitleTracks = emptyList()
+        activeOnlineSubtitleConfigs = emptyList()
         currentPlaybackRestricted = runCatching { db.isRestrictedKey(dedupKey) }.getOrDefault(false)
+
+        currentFailoverQueue = mutableListOf()
+        if (!dedupKey.startsWith("live:") && currentEpisodeId.isBlank()) {
+            val item = runCatching { db.getItemByDedupKey(dedupKey) }.getOrNull()
+            if (item != null) {
+                for (v in item.versions) {
+                    val sid = v.streamId
+                    if (sid.isNotBlank() && !url.contains("/$sid.")) {
+                        currentFailoverQueue.add(sid to v.containerExtension)
+                    }
+                }
+            }
+        }
 
         if (playerView == null) {
             setupPlayerView()
@@ -1010,12 +1332,32 @@ class MainActivity : Activity() {
         exoPlayer = null
 
         showOsd()
+        prepareAndStartResolvedStream(
+            sessionId = sessionId,
+            url = url,
+            title = title,
+            startMs = startMs,
+            dedupKey = dedupKey,
+            containerExt = containerExt,
+            isRecoveryRetry = false
+        )
+    }
 
+    private fun prepareAndStartResolvedStream(
+        sessionId: Long,
+        url: String,
+        title: String,
+        startMs: Long,
+        dedupKey: String,
+        containerExt: String,
+        isRecoveryRetry: Boolean
+    ) {
         val isMkv = containerExt.equals("mkv", ignoreCase = true) || url.contains(".mkv")
         val isMp4 = containerExt.equals("mp4", ignoreCase = true) || url.contains(".mp4")
         val isHls = containerExt.equals("m3u8", ignoreCase = true) || url.contains(".m3u8")
+        val isLive = dedupKey.startsWith("live:")
 
-        // Resolve IPTV 302 redirect on background thread with VLC User-Agent to prevent 509 header loss
+        resolveStreamThread?.interrupt()
         resolveStreamThread = thread(name = "sv-resolve-$sessionId") {
             var finalPlayUrl = url
             try {
@@ -1043,7 +1385,46 @@ class MainActivity : Activity() {
             }
 
             if (Thread.currentThread().isInterrupted || activePlaybackSessionId != sessionId) return@thread
-            val onlineSubs = loadOnlineSubtitleConfigs(dedupKey, title)
+
+            var initialSubs: List<MediaItem.SubtitleConfiguration> = if (isRecoveryRetry) activeOnlineSubtitleConfigs else emptyList()
+            if (!isLive && !isRecoveryRetry) {
+                runCatching { subtitleService.pruneSubtitleCache() }
+                val epSnapshot = currentEpisodeId
+                val fastConfigs = runCatching {
+                    kotlinx.coroutines.runBlocking {
+                        kotlinx.coroutines.withTimeoutOrNull(3000L) {
+                            val (tracks, offMs) = resolveSubtitleTrackList(dedupKey, title, epSnapshot)
+                            activeOnlineSubtitleTracks = tracks
+                            if (tracks.isEmpty()) emptyList() else buildSubtitleConfigurations(tracks, offMs)
+                        }
+                    }
+                }.getOrNull()
+                if (fastConfigs != null) {
+                    initialSubs = fastConfigs
+                    activeOnlineSubtitleConfigs = fastConfigs
+                } else {
+                    lateSubThread?.interrupt()
+                    lateSubThread = thread(name = "sv-late-sub-$sessionId") {
+                        val lateConfigs = runCatching {
+                            kotlinx.coroutines.runBlocking {
+                                kotlinx.coroutines.withTimeoutOrNull(12_000L) {
+                                    val tracks = activeOnlineSubtitleTracks.ifEmpty {
+                                        resolveSubtitleTrackList(dedupKey, title, epSnapshot).first
+                                    }
+                                    activeOnlineSubtitleTracks = tracks
+                                    val offMs = prefs.getSubtitleOffsetMs(subtitleOffsetPrefKey())
+                                    if (tracks.isEmpty()) emptyList() else buildSubtitleConfigurations(tracks, offMs)
+                                }
+                            }
+                        }.getOrNull() ?: emptyList()
+                        if (lateConfigs.isNotEmpty() && !Thread.currentThread().isInterrupted && activePlaybackSessionId == sessionId) {
+                            runOnUiThread {
+                                attachSubtitlesToActivePlayer(lateConfigs, sessionId)
+                            }
+                        }
+                    }
+                }
+            }
             if (Thread.currentThread().isInterrupted || activePlaybackSessionId != sessionId) return@thread
 
             runOnUiThread {
@@ -1072,7 +1453,7 @@ class MainActivity : Activity() {
 
                 val mediaItemBuilder = MediaItem.Builder()
                     .setUri(Uri.parse(finalPlayUrl))
-                if (onlineSubs.isNotEmpty()) mediaItemBuilder.setSubtitleConfigurations(onlineSubs)
+                if (initialSubs.isNotEmpty()) mediaItemBuilder.setSubtitleConfigurations(initialSubs)
 
                 if (isMkv) {
                     mediaItemBuilder.setMimeType(MimeTypes.APPLICATION_MATROSKA)
@@ -1082,16 +1463,37 @@ class MainActivity : Activity() {
                     mediaItemBuilder.setMimeType(MimeTypes.APPLICATION_M3U8)
                 }
 
+                val loadControl = if (isLive) {
+                    DefaultLoadControl.Builder()
+                        .setBufferDurationsMs(4_000, 15_000, 1_500, 2_500)
+                        .build()
+                } else {
+                    DefaultLoadControl.Builder()
+                        .setBufferDurationsMs(20_000, 60_000, 2_500, 5_000)
+                        .setBackBuffer(10_000, true)
+                        .build()
+                }
+
                 val player = ExoPlayer.Builder(this@MainActivity)
                     .setMediaSourceFactory(mediaSourceFactory)
+                    .setLoadControl(loadControl)
                     .build()
 
-                player.trackSelectionParameters = player.trackSelectionParameters
-                    .buildUpon()
-                    .setPreferredTextLanguage("en")
+                val activeProfId = prefs.getActiveProfileId()
+                val prefAudio = prefs.getProfilePreferredAudioLang(activeProfId)
+                val prefSub = prefs.getProfilePreferredSubLang(activeProfId).ifBlank {
+                    prefs.loadCredentials().preferredSubtitleLanguages.firstOrNull() ?: "en"
+                }
+                val subsDisabled = prefs.getProfileSubtitlesDisabled(activeProfId)
+
+                val tspBuilder = player.trackSelectionParameters.buildUpon()
+                    .setPreferredTextLanguage(prefSub)
                     .setSelectUndeterminedTextLanguage(true)
-                    .setTrackTypeDisabled(C.TRACK_TYPE_TEXT, false)
-                    .build()
+                    .setTrackTypeDisabled(C.TRACK_TYPE_TEXT, subsDisabled)
+                if (prefAudio.isNotBlank()) {
+                    tspBuilder.setPreferredAudioLanguage(prefAudio)
+                }
+                player.trackSelectionParameters = tspBuilder.build()
 
                 playerView?.player = player
                 player.setMediaItem(mediaItemBuilder.build())
@@ -1135,16 +1537,51 @@ class MainActivity : Activity() {
                         }
                     }
 
+                    override fun onIsPlayingChanged(isPlaying: Boolean) {
+                        updateKeepScreenOn(isPlaying)
+                    }
+
                     override fun onPlaybackStateChanged(playbackState: Int) {
-                        if (playbackState == Player.STATE_READY) {
-                            updateOsdTime()
+                        when (playbackState) {
+                            Player.STATE_BUFFERING -> {
+                                progressHandler.removeCallbacks(stallWatchdogRunnable)
+                                progressHandler.postDelayed(stallWatchdogRunnable, 20_000L)
+                            }
+                            Player.STATE_READY -> {
+                                progressHandler.removeCallbacks(stallWatchdogRunnable)
+                                updateOsdTime()
+                            }
+                            Player.STATE_ENDED -> {
+                                progressHandler.removeCallbacks(stallWatchdogRunnable)
+                                updateKeepScreenOn(false)
+                                val totalDur = if (player.duration > 0L) player.duration else currentExpectedDurationMs
+                                if (currentDedupKey.isNotEmpty() && totalDur > 60_000L) {
+                                    val keyLit = org.json.JSONObject.quote(currentDedupKey)
+                                    val epLit = org.json.JSONObject.quote(currentEpisodeId)
+                                    webView.evaluateJavascript(
+                                        "if(window.recordPlaybackProgress){ window.recordPlaybackProgress($keyLit, $totalDur, $totalDur, $epLit); }",
+                                        null
+                                    )
+                                }
+                                if (!isLive && queuedNextUrl.isNotBlank()) {
+                                    isUpNextVisible = true
+                                    upNextTitleView?.text = queuedNextTitle.ifBlank { "Next Episode" }
+                                    upNextCountdownSec = 10
+                                    hudOverlay?.visibility = View.VISIBLE
+                                    upNextOverlay?.visibility = View.VISIBLE
+                                    progressHandler.removeCallbacks(upNextTickRunnable)
+                                    progressHandler.post(upNextTickRunnable)
+                                }
+                            }
                         }
                     }
 
                     override fun onPlayerError(error: PlaybackException) {
                         Log.e("StreamVault", "Direct Player Error: ${error.message} (Code: ${error.errorCodeName})", error)
-                        com.streamvault.tv.data.DiagLog.add("Playback error ${error.errorCodeName} on ${if (currentDedupKey.startsWith("live:")) "a live channel" else "a title"}")
-                        flashCenterIndicator("Stream unavailable (${error.errorCodeName})")
+                        triggerStreamRecoveryOrFailover(
+                            reason = error.errorCodeName,
+                            resumePosMs = player.currentPosition.coerceAtLeast(0L)
+                        )
                     }
                 })
 
@@ -1159,6 +1596,7 @@ class MainActivity : Activity() {
     }
 
     private fun updateOsdTime() {
+
         val player = exoPlayer ?: return
         val cur = player.currentPosition
         val dur = if (player.duration > 0) player.duration else currentExpectedDurationMs
@@ -1256,11 +1694,17 @@ class MainActivity : Activity() {
         activePlaybackSessionId = playbackSessionCounter.incrementAndGet()
         resolveStreamThread?.interrupt()
         resolveStreamThread = null
+        lateSubThread?.interrupt()
+        lateSubThread = null
+        progressHandler.removeCallbacks(stallWatchdogRunnable)
+        hideUpNextOverlay()
+        updateKeepScreenOn(false)
         val wasRestricted = currentPlaybackRestricted
         currentPlaybackRestricted = false
 
         val pos = exoPlayer?.currentPosition ?: 0L
         val dur = if ((exoPlayer?.duration ?: 0L) > 0) exoPlayer?.duration ?: 0L else currentExpectedDurationMs
+        val exitedEpisodeId = currentEpisodeId
 
         if (isAudioSubDrawerOpen) {
             closeAudioSubDrawer()
@@ -1285,9 +1729,11 @@ class MainActivity : Activity() {
 
         // Inform WebView of watch progress to update "Resume" button & save to server
         if (!wasRestricted) {
-            val js = "if(window.onPlaybackExited){ window.onPlaybackExited(${org.json.JSONObject.quote(currentDedupKey)}, $pos, $dur); }"
+            val js = "if(window.onPlaybackExited){ window.onPlaybackExited(${org.json.JSONObject.quote(currentDedupKey)}, $pos, $dur, ${org.json.JSONObject.quote(exitedEpisodeId)}); }"
             webView.evaluateJavascript(js, null)
         }
+        currentEpisodeId = ""
+        queuedNextUrl = ""
     }
 
     override fun dispatchKeyEvent(event: KeyEvent): Boolean {
@@ -1297,6 +1743,18 @@ class MainActivity : Activity() {
             // 1. If native ExoPlayer mode is active (resolving or streaming)
             if (isPlayingVideo) {
                 // F3: Back button always exits, even during stream resolution when exoPlayer is still preparing
+                if (isUpNextVisible) {
+                    if (keyCode == KeyEvent.KEYCODE_DPAD_CENTER || keyCode == KeyEvent.KEYCODE_ENTER) {
+                        playQueuedNextEpisode()
+                        playAcousticTick()
+                        return true
+                    }
+                    if (keyCode == KeyEvent.KEYCODE_BACK) {
+                        hideUpNextOverlay()
+                        exitNativePlayer()
+                        return true
+                    }
+                }
                 if (keyCode == KeyEvent.KEYCODE_BACK) {
                     if (isAudioSubDrawerOpen) {
                         closeAudioSubDrawer()
@@ -1536,6 +1994,7 @@ class MainActivity : Activity() {
 
     override fun onPause() {
         super.onPause()
+        updateKeepScreenOn(false)
         if (isPlayingVideo && currentPlaybackRestricted) {
             exitNativePlayer()
         } else if (isPlayingVideo && exoPlayer != null) {
@@ -1546,7 +2005,8 @@ class MainActivity : Activity() {
             if (pos > 5000L && currentDedupKey.isNotEmpty()) {
                 val activeProfId = prefs.getActiveProfileId()
                 db.savePlaybackProgress(currentDedupKey, pos, dur, activeProfId)
-                val js = "if(window.recordPlaybackProgress){ window.recordPlaybackProgress(${org.json.JSONObject.quote(currentDedupKey)}, $pos, $dur); }"
+                if (currentEpisodeId.isNotBlank()) db.saveEpisodeProgress(currentEpisodeId, pos, dur, activeProfId)
+                val js = "if(window.recordPlaybackProgress){ window.recordPlaybackProgress(${org.json.JSONObject.quote(currentDedupKey)}, $pos, $dur, ${org.json.JSONObject.quote(currentEpisodeId)}); }"
                 webView.evaluateJavascript(js, null)
             }
         }
@@ -1558,6 +2018,7 @@ class MainActivity : Activity() {
 
     override fun onStop() {
         super.onStop()
+        updateKeepScreenOn(false)
         if (isPlayingVideo && currentPlaybackRestricted) {
             exitNativePlayer()
         } else if (isPlayingVideo && exoPlayer != null) {
@@ -1567,7 +2028,8 @@ class MainActivity : Activity() {
             if (pos > 5000L && currentDedupKey.isNotEmpty()) {
                 val activeProfId = prefs.getActiveProfileId()
                 db.savePlaybackProgress(currentDedupKey, pos, dur, activeProfId)
-                val js = "if(window.recordPlaybackProgress){ window.recordPlaybackProgress(${org.json.JSONObject.quote(currentDedupKey)}, $pos, $dur); }"
+                if (currentEpisodeId.isNotBlank()) db.saveEpisodeProgress(currentEpisodeId, pos, dur, activeProfId)
+                val js = "if(window.recordPlaybackProgress){ window.recordPlaybackProgress(${org.json.JSONObject.quote(currentDedupKey)}, $pos, $dur, ${org.json.JSONObject.quote(currentEpisodeId)}); }"
                 webView.evaluateJavascript(js, null)
             }
         }

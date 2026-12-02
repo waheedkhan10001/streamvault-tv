@@ -21,7 +21,7 @@ async function newApp(browser, hasLogin) {
     window.fetch = async () => new Response(JSON.stringify({ ok: true, success: true }), { status: 200, headers: { 'Content-Type': 'application/json' } });
     const account = { accountId: 'a', email: 'o@x.tv', displayName: 'Owner' };
     const profiles = [{ id: 'p1', name: 'Owner', avatarColor: '#7C3AED', isKids: false, theme: 'purple', isPrimary: true, updatedAt: 1 }];
-    const movie = { dedupKey: 'm1', primaryStreamId: '501', id: 'm1', cleanTitle: 'Test Movie', mediaType: 'MOVIE', year: 2024, rating: 7, posterUrl: '', backdropUrl: '', qualityBadges: ['1080p'], language: 'English', genres: ['Drama'], plot: 'p', certification: 'PG', isAdult: false, isWatched: false, resumePositionMs: 0, durationMs: 0, runtimeMins: 100, versions: [{ streamId: '501', containerExtension: 'mkv', rawTitle: 'Test Movie', languageTag: 'English', qualityTag: '1080p' }], episodes: [] };
+    const movie = { dedupKey: 'm1', primaryStreamId: '501', id: 'm1', cleanTitle: 'Test Movie', mediaType: 'MOVIE', year: 2024, rating: 7, posterUrl: '', backdropUrl: '', qualityBadges: ['1080p'], language: 'English', genres: ['Drama'], plot: 'p', certification: 'PG', isAdult: false, isWatched: false, resumePositionMs: 120000, durationMs: 6000000, runtimeMins: 100, versions: [{ streamId: '501', containerExtension: 'mkv', rawTitle: 'Test Movie', languageTag: 'English', qualityTag: '1080p' }], episodes: [] };
     const series = { ...movie, dedupKey: 's1', primaryStreamId: '900', cleanTitle: 'Test Series', mediaType: 'SERIES', versions: [], episodes: [{ id: '7001', season: 1, episodeNum: 1, title: 'Pilot', containerExtension: 'mp4' }, { id: '7002', season: 1, episodeNum: 2, title: 'Two', containerExtension: 'mp4' }] };
     window.__played = []; window.__urlCalls = [];
     window.AndroidApp = {
@@ -40,7 +40,7 @@ async function newApp(browser, hasLogin) {
         if (p === '/api/profiles') return J({ ok: true, profiles, activeProfileId: 'p1' });
         if (p === '/api/playlists') return J({ ok: true, playlists: [] });
         if (p === '/api/home') return J({ hero: movie, rows: [{ title: 'Featured', items: [movie, series] }] });
-        if (p === '/api/detail') { const k = (path.match(/dedupKey=([^&]+)/) || [])[1]; return J({ ok: true, item: k === 's1' ? series : movie, related: [] }); }
+        if (p === '/api/detail') { const k = (path.match(/dedupKey=([^&]+)/) || [])[1]; if (k === 'missing_key') return J({ ok: false, error: 'Item not found' }); return J({ ok: true, item: k === 's1' ? series : movie, related: [] }); }
         if (p === '/api/query') return J({ items: [movie, series], totalMatched: 2, hasMore: false });
         return J({ ok: true, items: [] });
       },
@@ -80,6 +80,12 @@ async function run() {
   await page.keyboard.press('Enter'); await sleep(500);
   played = await page.evaluate(() => window.__played);
   check('Enter on the main button starts playback', played.length === 4, 'plays: ' + played.length);
+  await page.evaluate(() => window.startMoviePlayback('m1', 0, 0)); await sleep(300);
+  played = await page.evaluate(() => window.__played);
+  check('explicit Start Over (offset 0) starts at 0 even when movie has resume progress', played.length === 5 && played[4][2] === 0, JSON.stringify(played[4]));
+  await page.evaluate(() => window.startMoviePlayback('missing_key', 0, 0)); await sleep(300);
+  played = await page.evaluate(() => window.__played);
+  check('failed /api/detail for another key never plays stale previous title', played.length === 5, 'plays: ' + played.length);
   check('still no alert box', page.dialogs.length === 0, page.dialogs.join(' | '));
   await page.close();
 

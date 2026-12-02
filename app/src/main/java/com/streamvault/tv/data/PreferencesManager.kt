@@ -186,6 +186,52 @@ class PreferencesManager(context: Context) {
         prefs.edit().putString("active_profile_id", profileId.trim()).apply()
     }
 
+    // --- Subtitle timing offset per movie / episode (#19) ---
+    fun getSubtitleOffsetMs(key: String): Long {
+        if (key.isBlank()) return 0L
+        return prefs.getLong("sub_offset_ms_$key", 0L)
+    }
+
+    fun setSubtitleOffsetMs(key: String, offsetMs: Long) {
+        if (key.isBlank()) return
+        if (offsetMs == 0L) {
+            prefs.edit().remove("sub_offset_ms_$key").apply()
+        } else {
+            prefs.edit().putLong("sub_offset_ms_$key", offsetMs).apply()
+        }
+    }
+
+    // --- Per-profile audio & subtitle language preference (#25) ---
+    fun getProfilePreferredAudioLang(profileId: String): String {
+        if (profileId.isBlank()) return ""
+        return prefs.getString("prof_audio_lang_$profileId", "") ?: ""
+    }
+
+    fun setProfilePreferredAudioLang(profileId: String, lang: String) {
+        if (profileId.isBlank()) return
+        prefs.edit().putString("prof_audio_lang_$profileId", lang.trim()).apply()
+    }
+
+    fun getProfilePreferredSubLang(profileId: String): String {
+        if (profileId.isBlank()) return ""
+        return prefs.getString("prof_sub_lang_$profileId", "") ?: ""
+    }
+
+    fun setProfilePreferredSubLang(profileId: String, lang: String) {
+        if (profileId.isBlank()) return
+        prefs.edit().putString("prof_sub_lang_$profileId", lang.trim()).apply()
+    }
+
+    fun getProfileSubtitlesDisabled(profileId: String): Boolean {
+        if (profileId.isBlank()) return false
+        return prefs.getBoolean("prof_sub_disabled_$profileId", false)
+    }
+
+    fun setProfileSubtitlesDisabled(profileId: String, disabled: Boolean) {
+        if (profileId.isBlank()) return
+        prefs.edit().putBoolean("prof_sub_disabled_$profileId", disabled).apply()
+    }
+
     fun getRecentSearches(profileId: String = ""): List<String> {
         val key = if (profileId.isNotBlank()) "recent_searches_$profileId" else "recent_searches"
         val raw = prefs.getString(key, "") ?: ""

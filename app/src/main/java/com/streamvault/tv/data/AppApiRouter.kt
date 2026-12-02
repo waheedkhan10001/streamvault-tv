@@ -188,9 +188,16 @@ class AppApiRouter(
     private fun startPackDownload(): String {
         if (packRunning.compareAndSet(false, true)) {
             Thread({
+                PackSyncForegroundService.start(context, "Downloading catalogue pack...")
                 try {
-                    if (packManager.downloadAndInstall()) syncEngine.startBackgroundTmdbEnrichment()   // fills the catalog from the pack
-                } finally { packRunning.set(false) }
+                    if (packManager.downloadAndInstall()) {
+                        PackSyncForegroundService.update(context, "Applying catalogue enrichment...")
+                        syncEngine.startBackgroundTmdbEnrichment()
+                    }
+                } finally {
+                    packRunning.set(false)
+                    PackSyncForegroundService.stop(context)
+                }
             }, "pack-download").also { it.isDaemon = true }.start()
         }
         return packStatusJson()
@@ -481,6 +488,7 @@ class AppApiRouter(
         val activeProf = getActiveUserProfile()
         val obj = JSONObject(bodyStr.ifBlank { "{}" })
         val dedupKey = obj.optString("dedupKey")
+        val episodeId = obj.optString("episodeId", "").trim()
         val positionMs = obj.optLong("positionMs", obj.optLong("position", 0L))
         val durationMs = obj.optLong("durationMs", obj.optLong("duration", 0L))
         val explicitWatched = if (obj.has("isWatched") && !obj.isNull("isWatched")) obj.optBoolean("isWatched") else null
@@ -494,6 +502,15 @@ class AppApiRouter(
             )
             if (!ok) {
                 return """{"ok":false,"error":"Progress recording rejected for adult content"}"""
+            }
+            if (episodeId.isNotBlank()) {
+                db.saveEpisodeProgress(
+                    episodeId = episodeId,
+                    positionMs = positionMs,
+                    durationMs = durationMs,
+                    profileId = activeProf.id,
+                    explicitWatched = explicitWatched
+                )
             }
         }
         return """{"ok":true}"""
@@ -572,8 +589,21 @@ class AppApiRouter(
             all.distinctBy { it.seasonNumber to it.episodeNumber }.sortedWith(compareBy({ it.seasonNumber }, { it.episodeNumber }))
         } else emptyList()
 
+        val epIds = episodes.map { it.episodeId }
+        val epProgMap = if (epIds.isNotEmpty()) db.getEpisodeProgressMap(epIds, activeProf.id) else emptyMap()
+        val epProgJson = JSONObject()
         val epArr = JSONArray()
         for (ep in episodes) {
+            val p = epProgMap[ep.episodeId]
+            val epResume = p?.resumePositionMs ?: ep.resumePositionMs
+            val epWatched = p?.isWatched ?: ep.isWatched
+            if (p != null) {
+                epProgJson.put(ep.episodeId, JSONObject().apply {
+                    put("resumePositionMs", epResume)
+                    put("isWatched", epWatched)
+                    put("updatedAt", p.updatedAt)
+                })
+            }
             epArr.put(JSONObject().apply {
                 put("id", ep.episodeId)
                 put("season", ep.seasonNumber)
@@ -583,12 +613,17 @@ class AppApiRouter(
                 put("containerExtension", ep.containerExtension)
                 put("durationSecs", ep.durationSecs)
                 put("runtimeMins", ep.durationSecs / 60)
+                put("resumePositionMs", epResume)
+                put("isWatched", epWatched)
             })
         }
+        val lastEpId = if (epIds.isNotEmpty()) db.getLastWatchedEpisodeId(epIds, activeProf.id) else null
 
         // The screen reads item.episodes and "related"; older callers read the top-level names, so both are sent
         val itemJson = mediaItemToJson(item)
         itemJson.put("episodes", epArr)
+        itemJson.put("episodeProgress", epProgJson)
+        if (!lastEpId.isNullOrBlank()) itemJson.put("lastEpisodeId", lastEpId)
         itemJson.put("parentAllowedForKids", db.isParentAllowedForKids(item.dedupKey))
         val relatedArr = mediaListToJsonArray(mlt)
         return JSONObject().apply {
@@ -1210,6 +1245,9 @@ class AppApiRouter(
                 put("theme", p.theme)
                 put("isPrimary", p.isPrimary)
                 put("updatedAt", p.updatedAt)
+                put("preferredAudioLang", prefs.getProfilePreferredAudioLang(p.id))
+                put("preferredSubLang", prefs.getProfilePreferredSubLang(p.id))
+                put("subtitlesDisabled", prefs.getProfileSubtitlesDisabled(p.id))
             })
         }
         return JSONObject().apply {
@@ -1270,6 +1308,17 @@ class AppApiRouter(
             theme = if (theme.isNotBlank()) theme else existing.theme,
             isKids = targetIsKids
         )
+        if (ok) {
+            if (json.has("preferredAudioLang")) {
+                prefs.setProfilePreferredAudioLang(id, json.optString("preferredAudioLang", ""))
+            }
+            if (json.has("preferredSubLang")) {
+                prefs.setProfilePreferredSubLang(id, json.optString("preferredSubLang", ""))
+            }
+            if (json.has("subtitlesDisabled")) {
+                prefs.setProfileSubtitlesDisabled(id, json.optBoolean("subtitlesDisabled", false))
+            }
+        }
 
         return if (ok) {
             val updated = db.getProfileById(id) ?: existing

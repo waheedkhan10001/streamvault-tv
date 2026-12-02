@@ -68,13 +68,15 @@ async function resolveStreamUrl(kind, id, ext, announce, dedupKey = '') {
 }
 
 // 7. HIGH-PRECISION CUSTOM NETFLIX VIDEO PLAYER & EXOPLAYER BRIDGE
-async function startMoviePlayback(dedupKey, verIdx = 0, startOffsetMs = 0, episodeId = null) {
-  let item = selectedDetailItem;
-  if (!item || item.dedupKey !== dedupKey) {
+let activePlaybackEpisodeId = '';
+
+async function startMoviePlayback(dedupKey, verIdx = 0, startOffsetMs = -1, episodeId = null) {
+  let item = (selectedDetailItem && selectedDetailItem.dedupKey === dedupKey) ? selectedDetailItem : null;
+  if (!item) {
     try {
       const res = await fetch(`/api/detail?dedupKey=${encodeURIComponent(dedupKey)}`);
       const data = await res.json();
-      if (data && data.item) {
+      if (data && data.item && data.item.dedupKey === dedupKey) {
         selectedDetailItem = data.item;
         item = data.item;
       }
@@ -83,7 +85,6 @@ async function startMoviePlayback(dedupKey, verIdx = 0, startOffsetMs = 0, episo
   if (!item) { showToast('Could not load this title. Please try again.'); return; }
 
   const ver = (item.versions || [])[verIdx] || { streamId: item.primaryStreamId, containerExtension: 'mp4' };
-  // Check if background preview video was already playing
   const pVideo = document.getElementById('detailPreviewVideo');
   if (pVideo) pVideo.pause();
 
@@ -91,33 +92,66 @@ async function startMoviePlayback(dedupKey, verIdx = 0, startOffsetMs = 0, episo
   let streamId = ver.streamId;
   let ext = ver.containerExtension || 'mkv';
   let streamTitle = item.cleanTitle;
+  let chosenEp = null;
+  let nextEp = null;
 
   if (item.mediaType === 'SERIES') {
-    let ep = null;
-    if (episodeId && item.episodes) {
-      ep = item.episodes.find(e => String(e.id) === String(episodeId));
+    const eps = item.episodes || [];
+    if (episodeId && eps.length > 0) {
+      chosenEp = eps.find(e => String(e.id) === String(episodeId)) || null;
     }
-    if (!ep && item.episodes && item.episodes.length > 0) {
-      ep = item.episodes[0];
+    if (!chosenEp && item.lastEpisodeId && eps.length > 0) {
+      chosenEp = eps.find(e => String(e.id) === String(item.lastEpisodeId)) || null;
     }
-    if (ep) {
-      streamId = ep.id;
-      ext = ep.containerExtension || 'mkv';
-      streamTitle = `${item.cleanTitle} - S${ep.season} E${ep.episodeNum}: ${ep.title || 'Episode ' + ep.episodeNum}`;
+    if (!chosenEp && eps.length > 0) {
+      chosenEp = eps[0];
+    }
+    if (chosenEp) {
+      streamId = chosenEp.id;
+      ext = chosenEp.containerExtension || 'mkv';
+      streamTitle = `${item.cleanTitle} - S${chosenEp.season} E${chosenEp.episodeNum}: ${chosenEp.title || 'Episode ' + chosenEp.episodeNum}`;
+      const idx = eps.findIndex(e => String(e.id) === String(chosenEp.id));
+      if (idx >= 0 && idx + 1 < eps.length) nextEp = eps[idx + 1];
     } else if (item.firstEpisodeStreamId) {
       streamId = item.firstEpisodeStreamId;
       ext = item.firstEpisodeExtension || 'mkv';
     }
   }
 
+  activePlaybackEpisodeId = chosenEp ? String(chosenEp.id) : (episodeId ? String(episodeId) : '');
   const directUrl = await resolveStreamUrl(typePart, streamId, ext, true, item.dedupKey);
   if (!directUrl) return;
-  const movieDurationMs = (item.runtimeMins && item.runtimeMins > 0) ? (item.runtimeMins * 60 * 1000) : (item.durationMs > 0 ? item.durationMs : 0);
+  const movieDurationMs = (chosenEp && chosenEp.durationSecs > 0)
+    ? (chosenEp.durationSecs * 1000)
+    : ((item.runtimeMins && item.runtimeMins > 0) ? (item.runtimeMins * 60 * 1000) : (item.durationMs > 0 ? item.durationMs : 0));
 
-  const seekMs = startOffsetMs > 0 ? startOffsetMs : (item.resumePositionMs > 30000 ? item.resumePositionMs : 0);
+  let autoResumeMs = 0;
+  if (chosenEp) {
+    const epProg = (item.episodeProgress && item.episodeProgress[chosenEp.id]) ? item.episodeProgress[chosenEp.id] : chosenEp;
+    if (epProg && epProg.resumePositionMs > 30000 && !epProg.isWatched) {
+      autoResumeMs = Number(epProg.resumePositionMs) || 0;
+    }
+  } else if (item.resumePositionMs > 30000 && !item.isWatched) {
+    autoResumeMs = Number(item.resumePositionMs) || 0;
+  }
+
+  // Explicit 0 ("Start Over" / "Watch Now" / explicit Restart) must start at 0 (#27).
+  const seekMs = startOffsetMs === 0 ? 0 : (startOffsetMs > 0 ? startOffsetMs : autoResumeMs);
 
   // If running inside Android TV Native Shell (ExoPlayer with hardware acceleration)
   if (window.AndroidApp && typeof window.AndroidApp.playStream === 'function') {
+    if (typeof window.AndroidApp.setPlaybackEpisode === 'function') {
+      window.AndroidApp.setPlaybackEpisode(activePlaybackEpisodeId);
+    }
+    if (typeof window.AndroidApp.setNextEpisode === 'function') {
+      if (nextEp) {
+        const nextUrl = await resolveStreamUrl('series', nextEp.id, nextEp.containerExtension || 'mkv', false, item.dedupKey);
+        const nextTitle = `${item.cleanTitle} - S${nextEp.season} E${nextEp.episodeNum}: ${nextEp.title || 'Episode ' + nextEp.episodeNum}`;
+        window.AndroidApp.setNextEpisode(nextUrl || '', nextTitle, String(nextEp.id), nextEp.containerExtension || 'mkv');
+      } else {
+        window.AndroidApp.setNextEpisode('', '', '', '');
+      }
+    }
     window.AndroidApp.playStream(directUrl, streamTitle, seekMs, item.dedupKey, movieDurationMs, ext || 'mkv');
     return;
   }
@@ -150,11 +184,18 @@ async function startLivePlayback(streamId, chName) {
 }
 
 // Watch Progress Recording & Bridge Callback from Android ExoPlayer
-window.onPlaybackExited = async function(dedupKey, posMs, durMs) {
-  recordPlaybackProgress(dedupKey, posMs, durMs);
+window.onPlaybackExited = async function(dedupKey, posMs, durMs, episodeId = '') {
+  const epId = episodeId || activePlaybackEpisodeId || '';
+  recordPlaybackProgress(dedupKey, posMs, durMs, epId);
   if (selectedDetailItem && selectedDetailItem.dedupKey === dedupKey) {
     selectedDetailItem.resumePositionMs = posMs;
     if (durMs > 0) selectedDetailItem.durationMs = durMs;
+    if (epId && selectedDetailItem.episodes && selectedDetailItem.episodes.length > 0) {
+      const strip = document.getElementById('seriesEpisodesStrip');
+      if (strip && typeof renderEpisodeCardsHtml === 'function') {
+        strip.innerHTML = renderEpisodeCardsHtml(selectedDetailItem, selectedDetailSeason);
+      }
+    }
     const btnContainer = document.getElementById('detailActionButtonsContainer');
     if (btnContainer) {
       btnContainer.outerHTML = getDetailActionButtonsHtml(selectedDetailItem);
@@ -169,29 +210,40 @@ window.onPlaybackExited = async function(dedupKey, posMs, durMs) {
   }, 120);
 };
 
-async function recordPlaybackProgress(dedupKey, posMs, durMs) {
+async function recordPlaybackProgress(dedupKey, posMs, durMs, episodeId = '') {
   if (!dedupKey || posMs === undefined) return;
+  const epId = episodeId || activePlaybackEpisodeId || '';
+  const watchedNow = (durMs > 60000 && (posMs / durMs) >= 0.92);
   try {
+    const payload = { dedupKey, positionMs: posMs, durationMs: durMs };
+    if (epId) payload.episodeId = epId;
     await fetch('/api/progress', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ dedupKey, positionMs: posMs, durationMs: durMs })
+      body: JSON.stringify(payload)
     });
     if (typeof ProfileSyncManager !== 'undefined') {
       ProfileSyncManager.recordChange('progress', dedupKey, {
         resumePositionMs: posMs,
         durationMs: durMs,
-        isWatched: (durMs > 60000 && (posMs / durMs) >= 0.9)
+        isWatched: watchedNow
       });
     }
   } catch (_) {}
 
-  // Update in-memory item
+  // Update in-memory item & per-episode progress
   if (selectedDetailItem && selectedDetailItem.dedupKey === dedupKey) {
     selectedDetailItem.resumePositionMs = posMs;
     selectedDetailItem.durationMs = durMs;
-    if (durMs > 0 && (posMs / durMs) >= 0.90) {
-      selectedDetailItem.isWatched = true;
+    if (watchedNow) selectedDetailItem.isWatched = true;
+    if (epId) {
+      if (!selectedDetailItem.episodeProgress) selectedDetailItem.episodeProgress = {};
+      selectedDetailItem.episodeProgress[epId] = {
+        resumePositionMs: watchedNow ? 0 : posMs,
+        isWatched: watchedNow,
+        updatedAt: Date.now()
+      };
+      selectedDetailItem.lastEpisodeId = epId;
     }
     const container = document.getElementById('detailActionButtonsContainer');
     if (container) {

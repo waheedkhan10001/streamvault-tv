@@ -418,7 +418,11 @@ data class SubtitleTrackItem(
     val languageName: String,
     val isEmbedded: Boolean,
     val downloadUrl: String = "",
-    val format: String = "srt"
+    val format: String = "srt",
+    val releaseName: String = "",
+    val isHearingImpaired: Boolean = false,
+    val downloadCount: Int = 0,
+    val sourceProvider: String = "wyzie"
 )
 
 data class SyncProgressState(

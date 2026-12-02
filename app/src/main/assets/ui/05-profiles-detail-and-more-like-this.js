@@ -357,18 +357,30 @@ function kidsAllowBtnHtml(item) {
 
 function getDetailActionButtonsHtml(item) {
   const isWatched = Boolean(item.isWatched);
-  const hasResume = (item.resumePositionMs && item.resumePositionMs > 30000 && !isWatched);
-  const resumeTimeStr = hasResume ? formatTime(item.resumePositionMs / 1000) : '';
+  let hasResume = (item.resumePositionMs && item.resumePositionMs > 30000 && !isWatched);
+  let resumeMs = hasResume ? Number(item.resumePositionMs) || 0 : 0;
+  let resumeTimeStr = hasResume ? formatTime(resumeMs / 1000) : '';
 
   if (item.mediaType === 'SERIES') {
-    const firstEp = (item.episodes && item.episodes.length > 0) ? item.episodes[0] : null;
-    const epId = firstEp ? firstEp.id : '';
-    const epLabel = firstEp ? `S${firstEp.season} E${firstEp.episodeNum}` : 'Episode 1';
-
+    const eps = item.episodes || [];
+    const targetEp = (item.lastEpisodeId && eps.find(e => String(e.id) === String(item.lastEpisodeId)))
+      || (eps.length > 0 ? eps[0] : null);
+    const epId = targetEp ? targetEp.id : '';
+    const epProg = (epId && item.episodeProgress && item.episodeProgress[epId]) ? item.episodeProgress[epId] : null;
+    if (epProg && epProg.resumePositionMs > 30000 && !epProg.isWatched) {
+      hasResume = true;
+      resumeMs = Number(epProg.resumePositionMs) || 0;
+      resumeTimeStr = formatTime(resumeMs / 1000);
+    } else if (epProg && epProg.isWatched) {
+      hasResume = false;
+      resumeMs = 0;
+      resumeTimeStr = '';
+    }
+    const epLabel = targetEp ? `S${targetEp.season} E${targetEp.episodeNum}` : 'Episode 1';
     return `
       <div id="detailActionButtonsContainer" style="display:flex;gap:12px;align-items:center;padding-top:10px;flex-wrap:wrap;">
         ${hasResume ? `
-          <button tabindex="0" class="btn btn-primary tv-focusable detail-action-btn" onclick="startMoviePlayback(${jsArg(item.dedupKey)}, 0, ${Number(item.resumePositionMs) || 0}, ${jsArg(epId)})" onfocus="playNavSound()">
+          <button tabindex="0" class="btn btn-primary tv-focusable detail-action-btn" onclick="startMoviePlayback(${jsArg(item.dedupKey)}, 0, ${resumeMs}, ${jsArg(epId)})" onfocus="playNavSound()">
             ▶ Resume ${epLabel}
           </button>
           <button tabindex="0" class="btn tv-focusable detail-action-btn" onclick="startMoviePlayback(${jsArg(item.dedupKey)}, 0, 0, ${jsArg(epId)})" onfocus="playNavSound()">
@@ -447,18 +459,28 @@ function renderEpisodeCardsHtml(item, season) {
   if (eps.length === 0) {
     return '<div style="color:var(--muted);font-size:13px;padding:12px 0;">No episodes found for Season ' + season + '.</div>';
   }
-  return eps.map(ep => `
-    <div tabindex="0" class="episode-card tv-focusable" onclick="startMoviePlayback(${jsArg(item.dedupKey)}, 0, 0, ${jsArg(ep.id)})" onfocus="playNavSound()">
+  return eps.map(ep => {
+    const epProg = (item.episodeProgress && item.episodeProgress[ep.id]) ? item.episodeProgress[ep.id] : ep;
+    const epWatched = Boolean(epProg && epProg.isWatched);
+    const epResume = (!epWatched && epProg && epProg.resumePositionMs > 30000) ? Number(epProg.resumePositionMs) : 0;
+    const badgeRight = epWatched
+      ? '<span style="font-size:11px;color:#10B981;font-weight:700;">✓ Watched</span>'
+      : (epResume > 0
+          ? `<span style="font-size:11px;color:var(--theme-border);font-weight:700;">▶ ${formatTime(epResume / 1000)}</span>`
+          : (ep.durationSecs > 0 ? `<span style="font-size:11px;color:#9CA3AF;font-weight:700;">${Math.round(ep.durationSecs / 60)} min</span>` : ''));
+    return `
+    <div tabindex="0" class="episode-card tv-focusable" onclick="startMoviePlayback(${jsArg(item.dedupKey)}, 0, -1, ${jsArg(ep.id)})" onfocus="playNavSound()">
       <div style="display:flex;justify-content:space-between;align-items:center;">
         <span class="episode-badge">S${ep.season} E${ep.episodeNum}</span>
-        ${ep.durationSecs > 0 ? `<span style="font-size:11px;color:#9CA3AF;font-weight:700;">${Math.round(ep.durationSecs / 60)} min</span>` : ''}
+        ${badgeRight}
       </div>
       <div>
         <div class="episode-title">${escapeHtml(ep.title || 'Episode ' + ep.episodeNum)}</div>
         <div class="episode-plot">${escapeHtml(ep.plot || 'Play this episode.')}</div>
       </div>
     </div>
-  `).join('');
+  `;
+  }).join('');
 }
 
 function selectSeriesSeason(s) {
