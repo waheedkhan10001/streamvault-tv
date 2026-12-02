@@ -122,7 +122,7 @@ async function run() {
     const oldCols = old.prepare('PRAGMA table_info(accounts)').all().map(c => c.name);
     assert.ok(oldCols.includes('pin_hash') && oldCols.includes('pin_salt'), 'migrated DB has both PIN columns');
     assert.ok(old.prepare("SELECT name FROM sqlite_master WHERE name='rate_limits'").get(), 'rate_limits created');
-    assert.ok(old.prepare("SELECT name FROM sqlite_master WHERE name='pack_enrichment'").get(), 'pack_enrichment created');
+    assert.ok(old.prepare("SELECT name FROM sqlite_master WHERE name='shared_enrichments'").get(), 'shared_enrichments created');
     assert.equal(old.prepare('SELECT email FROM accounts').get().email, 'keep@me.com', 'existing rows preserved');
     old.exec(fs.readFileSync(path.join(dir, files[0]), 'utf8')); // 0001 must be re-runnable
     pass('schema.sql + 5 migrations verified on real SQLite (existing data kept, 0001 re-runnable).');
