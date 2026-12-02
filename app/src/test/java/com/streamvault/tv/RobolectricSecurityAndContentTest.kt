@@ -10,6 +10,7 @@ import com.streamvault.tv.data.MediaItem
 import com.streamvault.tv.data.MediaType
 import com.streamvault.tv.data.PreferencesManager
 import com.streamvault.tv.data.StreamVaultDatabase
+import com.streamvault.tv.data.SubtitleFilterMode
 import com.streamvault.tv.data.SuperFilterState
 import com.streamvault.tv.data.XtreamCredentials
 import kotlinx.coroutines.CoroutineScope
@@ -502,6 +503,77 @@ class RobolectricSecurityAndContentTest {
         assertFalse(router.isVersionNewer("2.9.2", "2.9.2"))
         assertFalse(router.isVersionNewer("2.9.1", "2.9.2"))
         router.shutdown()
+    }
+
+    @Test
+    fun testDbBackupAndSafetyNetOnUpgrade() {
+        db.upsertMediaBatch(listOf(createTestMediaItem("bak_mov", "Backup Film", "G", false)), markNewIfInserted = false)
+        db.onUpgrade(db.writableDatabase, 3, 4)
+        val dir = java.io.File(context.filesDir, "db_backups")
+        val backups = dir.listFiles()?.filter { it.name.endsWith(".bak") } ?: emptyList()
+        assertTrue("Migration must create a backup file", backups.isNotEmpty())
+        assertNotNull(db.getItemByDedupKey("bak_mov"))
+    }
+
+    @Test
+    fun testWholeWordAdultAndTmdbImdbFlags() {
+        assertFalse(StreamVaultDatabase.checkIsAdult("Young Adult", "Young Adult (2011)", "Comedy", "Drama"))
+        assertFalse(StreamVaultDatabase.checkIsAdult("Naughty or Nice", "Naughty or Nice (2012)", "Holiday", "Comedy"))
+        assertTrue(StreamVaultDatabase.checkIsAdult("Innocent Title", "Innocent Title", "Drama", "Drama", tmdbAdult = true))
+        assertTrue(StreamVaultDatabase.checkIsAdult("Innocent Title", "Innocent Title", "Drama", "Drama", imdbIsAdult = true))
+        assertTrue(StreamVaultDatabase.checkIsAdult("Title", "Title", "Adult 18+", "Drama"))
+    }
+
+    @Test
+    fun testKidsRegionalCertsAndParentAllowlist() {
+        assertEquals("U", ContentCertifications.normalizeAllAgesCertification("FR", "U"))
+        assertEquals("G", ContentCertifications.normalizeAllAgesCertification("BR", "L"))
+        assertNull(ContentCertifications.normalizeAllAgesCertification("US", "PG"))
+
+        val pg = createTestMediaItem("pg_allow", "Family PG Movie", certification = "PG", isAdult = false)
+        val adult = createTestMediaItem("xxx_nope", "Private Adult", certification = "R", isAdult = true)
+        db.upsertMediaBatch(listOf(pg, adult), markNewIfInserted = false)
+
+        assertFalse(db.isKidsAllowed("pg_allow"))
+        val router = makeRouter()
+        val auth = "Bearer tok_test"
+        val res = JSONObject(router.handle("POST", "/api/kids/allowlist", """{"dedupKey":"pg_allow","allowed":true}""", auth))
+        assertTrue(res.optBoolean("ok", false))
+        assertTrue(db.isKidsAllowed("pg_allow"))
+
+        val kids = db.queryMedia(SuperFilterState(), isKids = true)
+        assertTrue(kids.any { it.dedupKey == "pg_allow" })
+        assertFalse(db.allowTitleForKids("xxx_nope"))
+        router.shutdown()
+    }
+
+    @Test
+    fun testSearchAccentFoldingLikeEscapingAndOnlineSubtitlesFilter() {
+        val amelie = createTestMediaItem("amelie_2001", "Amélie", certification = "R", isAdult = false).copy(
+            cast = listOf("Audrey_Tautou"),
+            director = "100% RealDirector",
+            tmdbId = 194,
+            hasOnlineSubtitles = false
+        )
+        val decoy = createTestMediaItem("decoy_1", "Plain Film", certification = "R", isAdult = false).copy(
+            cast = listOf("AudreyXTautou"),
+            director = "100XYZ RealDirector",
+            tmdbId = 550,
+            hasOnlineSubtitles = false
+        )
+        db.upsertMediaBatch(listOf(amelie, decoy), markNewIfInserted = false)
+
+        val accentHits = db.queryMedia(SuperFilterState(searchQuery = "amelie"))
+        assertEquals(listOf("amelie_2001"), accentHits.map { it.dedupKey })
+
+        val actorHits = db.queryMedia(SuperFilterState(actorFilter = "Audrey_Tautou"))
+        assertEquals(listOf("amelie_2001"), actorHits.map { it.dedupKey })
+
+        val dirHits = db.queryMedia(SuperFilterState(directorFilter = "100%"))
+        assertEquals(listOf("amelie_2001"), dirHits.map { it.dedupKey })
+
+        val onlineSubsHits = db.queryMedia(SuperFilterState(subtitleFilterMode = SubtitleFilterMode.ONLINE_AVAILABLE))
+        assertTrue("TMDB id alone must not satisfy ONLINE_AVAILABLE", onlineSubsHits.isEmpty())
     }
 
     // =========================================================================

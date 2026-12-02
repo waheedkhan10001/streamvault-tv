@@ -48,6 +48,7 @@ class AppApiRouter(
                 path == "/api/verify-credentials" ||
                 path == "/api/sync-now" ||
                 path == "/api/clear-playlist" ||
+                path.startsWith("/api/kids/allowlist") ||
                 path.startsWith("/api/profiles")
 
         if (isProtected && !hasSession) {
@@ -136,6 +137,8 @@ class AppApiRouter(
                 method == "POST" && path == "/api/profiles/update" -> handleUpdateProfile(bodyStr)
                 method == "POST" && path == "/api/profiles/delete" -> handleDeleteProfile(bodyStr)
                 method == "POST" && path == "/api/profiles/switch" -> handleSwitchProfile(bodyStr)
+                method == "GET" && path == "/api/kids/allowlist" -> handleGetKidsAllowlist()
+                method == "POST" && path == "/api/kids/allowlist" -> handleSetKidsAllowlist(bodyStr)
 
                 else -> """{"error":"Endpoint not found","path":"$path"}"""
             }
@@ -586,6 +589,7 @@ class AppApiRouter(
         // The screen reads item.episodes and "related"; older callers read the top-level names, so both are sent
         val itemJson = mediaItemToJson(item)
         itemJson.put("episodes", epArr)
+        itemJson.put("parentAllowedForKids", db.isParentAllowedForKids(item.dedupKey))
         val relatedArr = mediaListToJsonArray(mlt)
         return JSONObject().apply {
             put("ok", true)
@@ -597,6 +601,38 @@ class AppApiRouter(
     }
 
     // Paged "More Like This": offset/limit, best matches first; hasMore tells the screen whether another page exists
+    private fun handleGetKidsAllowlist(): String {
+        val activeProf = getActiveUserProfile()
+        if (activeProf.isKids) {
+            return """{"ok":false,"error":"Allowlist is managed outside Kids Mode"}"""
+        }
+        return JSONObject().apply {
+            put("ok", true)
+            put("keys", JSONArray(db.getKidsParentAllowlist().toList()))
+        }.toString()
+    }
+
+    private fun handleSetKidsAllowlist(bodyStr: String): String {
+        val activeProf = getActiveUserProfile()
+        if (activeProf.isKids) {
+            return """{"ok":false,"error":"Exit Kids Mode with Master PIN to change allowed titles"}"""
+        }
+        val obj = JSONObject(bodyStr.ifBlank { "{}" })
+        val dedupKey = obj.optString("dedupKey", "").trim()
+        val allowed = obj.optBoolean("allowed", true)
+        if (dedupKey.isBlank()) return """{"ok":false,"error":"dedupKey required"}"""
+        if (allowed) {
+            val saved = db.allowTitleForKids(dedupKey)
+            if (!saved) return """{"ok":false,"error":"Restricted titles cannot be allowed in Kids Mode"}"""
+        } else {
+            db.revokeTitleForKids(dedupKey)
+        }
+        return JSONObject().apply {
+            put("ok", true)
+            put("allowed", allowed)
+        }.toString()
+    }
+
     private fun handleGetRelated(queryParams: Map<String, String>): String {
         val activeProf = getActiveUserProfile()
         val dedupKey = queryParams["dedupKey"] ?: ""

@@ -17,9 +17,12 @@ import java.util.Locale
 class StreamVaultDatabase(context: Context) :
     SQLiteOpenHelper(context, DB_NAME, null, DB_VERSION) {
 
+    private val appContext = context.applicationContext
+
     companion object {
         private const val DB_NAME = "streamvault_tv.db"
-        private const val DB_VERSION = 3
+        private const val DB_VERSION = 4
+        internal const val SCHEMA_VERSION = 4
 
         @Volatile
         private var INSTANCE: StreamVaultDatabase? = null
@@ -30,13 +33,31 @@ class StreamVaultDatabase(context: Context) :
             }
         }
 
-        fun checkIsAdult(cleanTitle: String, rawTitle: String, categoryName: String, genresText: String): Boolean {
+        private val ADULT_STRONG_REGEX = Regex(
+            """(?<![a-z0-9])(?:xxx|porn|porno|erotic|erotica|nsfw|brazzers|playboy|hustler|penthouse|bangbros|teams*skeet|redhat|xvideos|xnxx|onlyfans|hentai)(?![a-z0-9])|(?<![a-z0-9])18+(?![a-z0-9])"""
+        )
+        private val YOUNG_ADULT_REGEX = Regex("""youngs+adult""")
+        private val ADULT_WORD_REGEX = Regex("""adult""")
+        private val NAUGHTY_WORD_REGEX = Regex("""naughty""")
+        private val ADULT_CAT_HINT_REGEX = Regex("""(?<![a-z0-9])(?:xxx|18+|adult|porn|erotic|nsfw)(?![a-z0-9])""")
+
+        fun checkIsAdult(
+            cleanTitle: String,
+            rawTitle: String,
+            categoryName: String,
+            genresText: String,
+            tmdbAdult: Boolean = false,
+            imdbIsAdult: Boolean = false
+        ): Boolean {
+            if (tmdbAdult || imdbIsAdult) return true
             val text = "$cleanTitle $rawTitle $categoryName $genresText".lowercase(Locale.ROOT)
-            val tokens = listOf(
-                "xxx", "18+", "adult", "porn", "erotic", "nsfw", "redhat", "team skeet",
-                "brazzers", "playboy", "hustler", "penthouse", "bangbros", "naughty"
-            )
-            return tokens.any { text.contains(it) }
+            if (ADULT_STRONG_REGEX.containsMatchIn(text)) return true
+            val withoutYoungAdult = YOUNG_ADULT_REGEX.replace(text, " ")
+            if (ADULT_WORD_REGEX.containsMatchIn(withoutYoungAdult)) return true
+            if (NAUGHTY_WORD_REGEX.containsMatchIn(text) && ADULT_CAT_HINT_REGEX.containsMatchIn(categoryName.lowercase(Locale.ROOT))) {
+                return true
+            }
+            return false
         }
 
         // "Extras": content that is not mainstream movies or shows (naats, dance, stage drama clips,
@@ -68,6 +89,22 @@ class StreamVaultDatabase(context: Context) :
     override fun onConfigure(db: SQLiteDatabase) {
         super.onConfigure(db)
         db.enableWriteAheadLogging()
+        runCatching { db.rawQuery("PRAGMA busy_timeout = 5000", null).use { it.moveToFirst() } }
+        runCatching { db.rawQuery("PRAGMA synchronous = NORMAL", null).use { it.moveToFirst() } }
+    }
+
+    internal fun backupDatabaseFile(reason: String = "pre_migration"): java.io.File? {
+        return runCatching {
+            val dbFile = appContext.getDatabasePath(DB_NAME)
+            if (!dbFile.exists() || dbFile.length() <= 0L) return null
+            val dir = java.io.File(appContext.filesDir, "db_backups")
+            if (!dir.exists()) dir.mkdirs()
+            val backup = java.io.File(dir, "$DB_NAME.$reason.${System.currentTimeMillis()}.bak")
+            dbFile.copyTo(backup, overwrite = true)
+            val old = dir.listFiles()?.sortedByDescending { it.lastModified() } ?: emptyList()
+            old.drop(3).forEach { runCatching { it.delete() } }
+            backup
+        }.getOrNull()
     }
 
     override fun onOpen(db: SQLiteDatabase) {
@@ -79,6 +116,17 @@ class StreamVaultDatabase(context: Context) :
     fun refreshStatistics() { try { writableDatabase.execSQL("ANALYZE") } catch (_: Exception) {} }
 
     fun ensureSchemaUpdated(db: SQLiteDatabase) {
+        runCatching {
+            db.execSQL("CREATE TABLE IF NOT EXISTS app_flags (k TEXT PRIMARY KEY, v TEXT)")
+            val hasMediaTable = db.rawQuery("SELECT 1 FROM sqlite_master WHERE type='table' AND name='media_items'", null).use { it.moveToFirst() }
+            val hasMediaRows = hasMediaTable && db.rawQuery("SELECT 1 FROM media_items LIMIT 1", null).use { it.moveToFirst() }
+            val curVer = db.rawQuery("SELECT v FROM app_flags WHERE k = 'schema_version'", null).use {
+                if (it.moveToFirst()) it.getString(0).toIntOrNull() ?: 0 else 0
+            }
+            if (hasMediaRows && curVer < SCHEMA_VERSION) {
+                backupDatabaseFile("pre_v$SCHEMA_VERSION")
+            }
+        }
         try { db.execSQL("ALTER TABLE media_items ADD COLUMN is_adult INTEGER DEFAULT 0") } catch (_: Exception) {}
         try { db.execSQL("ALTER TABLE media_items ADD COLUMN is_extra INTEGER DEFAULT 0") } catch (_: Exception) {}
         try { db.execSQL("ALTER TABLE live_channels ADD COLUMN added_timestamp INTEGER DEFAULT 0") } catch (_: Exception) {}
@@ -168,6 +216,33 @@ class StreamVaultDatabase(context: Context) :
             """.trimIndent()
         )
         db.execSQL("CREATE INDEX IF NOT EXISTS idx_plf_prof ON profile_live_favorites(profile_id)")
+
+        db.execSQL(
+            """
+            CREATE TABLE IF NOT EXISTS kids_parent_allowlist (
+                dedup_key TEXT PRIMARY KEY,
+                added_at INTEGER NOT NULL
+            )
+            """.trimIndent()
+        )
+        try { db.execSQL("CREATE INDEX IF NOT EXISTS idx_media_type_added ON media_items(media_type, added_timestamp DESC)") } catch (_: Exception) {}
+        try { db.execSQL("CREATE INDEX IF NOT EXISTS idx_media_primary_stream ON media_items(primary_stream_id)") } catch (_: Exception) {}
+        try { db.execSQL("CREATE INDEX IF NOT EXISTS idx_live_added ON live_channels(added_timestamp DESC)") } catch (_: Exception) {}
+        runCatching {
+            db.execSQL("CREATE VIRTUAL TABLE IF NOT EXISTS media_fts USING fts4(dedup_key, search_text)")
+            val backfilled = db.rawQuery("SELECT 1 FROM app_flags WHERE k = 'fts_backfill_v1'", null).use { it.moveToFirst() }
+            if (!backfilled) {
+                val hasItems = db.rawQuery("SELECT 1 FROM media_items LIMIT 1", null).use { it.moveToFirst() }
+                if (hasItems) {
+                    db.execSQL("DELETE FROM media_fts")
+                    db.execSQL("INSERT INTO media_fts(dedup_key, search_text) SELECT dedup_key, search_blob FROM media_items")
+                }
+                db.execSQL("INSERT OR REPLACE INTO app_flags (k, v) VALUES ('fts_backfill_v1', '1')")
+            }
+        }
+        runCatching {
+            db.execSQL("INSERT OR REPLACE INTO app_flags (k, v) VALUES ('schema_version', '$SCHEMA_VERSION')")
+        }
     }
 
     override fun onCreate(db: SQLiteDatabase) {
@@ -195,7 +270,7 @@ class StreamVaultDatabase(context: Context) :
                 quality_badges TEXT DEFAULT '',
                 has_embedded_subtitles INTEGER DEFAULT 0,
                 embedded_sub_langs TEXT DEFAULT '',
-                has_online_subtitles INTEGER DEFAULT 1,
+                has_online_subtitles INTEGER DEFAULT 0,
                 embedded_audio_langs TEXT DEFAULT '',
                 category_id TEXT DEFAULT '',
                 category_name TEXT DEFAULT '',
@@ -288,6 +363,9 @@ class StreamVaultDatabase(context: Context) :
     }
 
     override fun onUpgrade(db: SQLiteDatabase, oldVersion: Int, newVersion: Int) {
+        if (oldVersion < newVersion) {
+            backupDatabaseFile("pre_v${newVersion}_from_${oldVersion}")
+        }
         ensureSchemaUpdated(db)
     }
 
@@ -491,6 +569,10 @@ class StreamVaultDatabase(context: Context) :
                 }
 
                 db.insertWithOnConflict("media_items", null, cv, SQLiteDatabase.CONFLICT_REPLACE)
+                runCatching {
+                    db.delete("media_fts", "dedup_key = ?", arrayOf(item.dedupKey))
+                    db.execSQL("INSERT INTO media_fts(dedup_key, search_text) VALUES (?, ?)", arrayOf(item.dedupKey, searchBlob))
+                }
             }
             db.setTransactionSuccessful()
         } finally {
@@ -568,7 +650,10 @@ class StreamVaultDatabase(context: Context) :
                 val cv = ContentValues().apply { put("versions_json", json); put("primary_stream_id", primary) }
                 db.update("media_items", cv, "dedup_key = ?", arrayOf(key))
             }
-            for (key in deleteKeys) db.delete("media_items", "dedup_key = ?", arrayOf(key))
+            for (key in deleteKeys) {
+                db.delete("media_items", "dedup_key = ?", arrayOf(key))
+                runCatching { db.delete("media_fts", "dedup_key = ?", arrayOf(key)) }
+            }
             for (id in deleteSeriesIds) db.delete("series_episodes", "series_id = ?", arrayOf(id))
             db.setTransactionSuccessful()
         } finally {
@@ -839,6 +924,10 @@ class StreamVaultDatabase(context: Context) :
             if (certification.isNotBlank()) put("certification", certification.trim().uppercase(Locale.ROOT))
         }
         db.update("media_items", cv, "dedup_key = ?", arrayOf(dedupKey))
+        runCatching {
+            db.delete("media_fts", "dedup_key = ?", arrayOf(dedupKey))
+            db.execSQL("INSERT INTO media_fts(dedup_key, search_text) VALUES (?, ?)", arrayOf(dedupKey, searchBlob))
+        }
     }
 
     /**
@@ -879,7 +968,7 @@ class StreamVaultDatabase(context: Context) :
         if (pairs.isEmpty()) return 0
         val db = writableDatabase
         var filled = 0
-        db.beginTransaction()
+        db.beginTransactionNonExclusive()
         try {
             val st = db.compileStatement("UPDATE media_items SET tmdb_id = ? WHERE dedup_key = ? AND (tmdb_id IS NULL OR tmdb_id = 0)")
             for ((key, id) in pairs) {
@@ -1065,9 +1154,9 @@ class StreamVaultDatabase(context: Context) :
         }
 
         // Kids mode rule:
-        // When on: show only titles with age cert <= young child level. Titles with NO certification are hidden!
+        // Show only all-ages titles or explicitly parent-allowlisted non-adult/non-extra titles.
         if (isKids) {
-            whereClauses.add(ContentCertifications.kidsClause("m.certification"))
+            whereClauses.add(kidsFilterSql("m"))
         }
 
         if (filter.mediaTypeFilter != null) {
@@ -1088,12 +1177,21 @@ class StreamVaultDatabase(context: Context) :
             args.addAll(filter.selectedLanguages)
         }
 
-        // Search query across Title, Plot, Cast, Director
+        // Search query across Title, Cast, Director, Genres (FTS4 prefix match when populated, LIKE fallback)
         if (filter.searchQuery.isNotBlank()) {
-            // Word-start matching: every typed word must START a word in the title, cast, director or genre
-            for (token in searchTokens(filter.searchQuery)) {
-                whereClauses.add("m.search_blob LIKE ?")
-                args.add("% $token%")
+            val tokens = searchTokens(filter.searchQuery)
+            val useFts = tokens.isNotEmpty() && runCatching {
+                db.rawQuery("SELECT 1 FROM media_fts LIMIT 1", null).use { it.moveToFirst() }
+            }.getOrDefault(false)
+            if (useFts) {
+                val ftsQuery = tokens.joinToString(" ") { t -> "${t.replace(""", "")}*" }
+                whereClauses.add("m.dedup_key IN (SELECT dedup_key FROM media_fts WHERE search_text MATCH ?)")
+                args.add(ftsQuery)
+            } else {
+                for (token in tokens) {
+                    whereClauses.add("m.search_blob LIKE ? ESCAPE '!'")
+                    args.add("% ${escapeLike(token)}%")
+                }
             }
         }
 
@@ -1117,21 +1215,21 @@ class StreamVaultDatabase(context: Context) :
             args.add("%|$excluded|%")
         }
 
-        // Subtitle filter mode
+        // Subtitle filter mode (#62: TMDB id does not guarantee online subtitles exist)
         when (filter.subtitleFilterMode) {
             SubtitleFilterMode.ANY -> {}
             SubtitleFilterMode.ANY_SUBTITLES -> {
-                whereClauses.add("(m.has_embedded_subtitles = 1 OR m.has_online_subtitles = 1 OR m.tmdb_id > 0)")
+                whereClauses.add("(m.has_embedded_subtitles = 1 OR m.has_online_subtitles = 1)")
             }
             SubtitleFilterMode.EMBEDDED_ONLY -> {
                 whereClauses.add("m.has_embedded_subtitles = 1")
             }
             SubtitleFilterMode.ONLINE_AVAILABLE -> {
-                whereClauses.add("(m.has_online_subtitles = 1 OR m.tmdb_id > 0)")
+                whereClauses.add("m.has_online_subtitles = 1")
             }
             SubtitleFilterMode.SPECIFIC_LANGUAGE -> {
-                whereClauses.add("(m.embedded_sub_langs LIKE ? OR m.has_online_subtitles = 1)")
-                args.add("%${filter.specificSubtitleLanguage}%")
+                whereClauses.add("(m.embedded_sub_langs LIKE ? ESCAPE '!' OR m.has_online_subtitles = 1)")
+                args.add("%${escapeLike(filter.specificSubtitleLanguage)}%")
             }
         }
 
@@ -1159,9 +1257,10 @@ class StreamVaultDatabase(context: Context) :
 
         // Stream Quality badge
         if (!filter.qualityFilter.isNullOrBlank()) {
-            whereClauses.add("(m.quality_badges LIKE ? OR m.versions_json LIKE ?)")
-            args.add("%${filter.qualityFilter}%")
-            args.add("%${filter.qualityFilter}%")
+            val qEsc = escapeLike(filter.qualityFilter)
+            whereClauses.add("(m.quality_badges LIKE ? ESCAPE '!' OR m.versions_json LIKE ? ESCAPE '!')")
+            args.add("%$qEsc%")
+            args.add("%$qEsc%")
         }
 
         // Hide Watched
@@ -1179,16 +1278,16 @@ class StreamVaultDatabase(context: Context) :
             args.add(filter.serverCategoryId)
         }
 
-        // Actor Chip Filter
+        // Actor Chip Filter (#62 LIKE escaping)
         if (!filter.actorFilter.isNullOrBlank()) {
-            whereClauses.add("m.cast_text LIKE ?")
-            args.add("%${filter.actorFilter}%")
+            whereClauses.add("m.cast_text LIKE ? ESCAPE '!'")
+            args.add("%${escapeLike(filter.actorFilter)}%")
         }
 
-        // Director Chip Filter
+        // Director Chip Filter (#62 LIKE escaping)
         if (!filter.directorFilter.isNullOrBlank()) {
-            whereClauses.add("m.director LIKE ?")
-            args.add("%${filter.directorFilter}%")
+            whereClauses.add("m.director LIKE ? ESCAPE '!'")
+            args.add("%${escapeLike(filter.directorFilter)}%")
         }
 
         val whereSql = if (whereClauses.isEmpty()) "" else "WHERE " + whereClauses.joinToString(" AND ")
@@ -1243,20 +1342,21 @@ class StreamVaultDatabase(context: Context) :
     fun getAutocompleteSuggestions(prefix: String, isKids: Boolean = false, limit: Int = 10): List<String> {
         val clean = prefix.trim()
         if (clean.length < 2) return emptyList()
+        val cleanEsc = escapeLike(clean)
         val db = readableDatabase
         val suggestions = LinkedHashSet<String>()
 
-        val kidsClause = if (isKids) "AND " + ContentCertifications.kidsClause("certification") else ""
+        val kidsClause = if (isKids) "AND " + kidsFilterSql("media_items") else ""
 
         // 1. Matching Titles starting with or containing the prefix
         db.rawQuery(
             """
             SELECT clean_title FROM media_items
-            WHERE is_adult = 0 AND is_extra = 0 $kidsClause AND (clean_title LIKE ? OR clean_title LIKE ?)
-            ORDER BY CASE WHEN clean_title LIKE ? THEN 0 ELSE 1 END, rating DESC
+            WHERE is_adult = 0 AND is_extra = 0 $kidsClause AND (clean_title LIKE ? ESCAPE '!' OR clean_title LIKE ? ESCAPE '!')
+            ORDER BY CASE WHEN clean_title LIKE ? ESCAPE '!' THEN 0 ELSE 1 END, rating DESC
             LIMIT ?
             """.trimIndent(),
-            arrayOf("$clean%", "% $clean%", "$clean%", limit.toString())
+            arrayOf("$cleanEsc%", "% $cleanEsc%", "$cleanEsc%", limit.toString())
         ).use { c ->
             while (c.moveToNext()) {
                 suggestions.add(c.getString(0))
@@ -1268,10 +1368,10 @@ class StreamVaultDatabase(context: Context) :
             db.rawQuery(
                 """
                 SELECT cast_text, director FROM media_items
-                WHERE is_adult = 0 AND is_extra = 0 $kidsClause AND (cast_text LIKE ? OR director LIKE ?)
+                WHERE is_adult = 0 AND is_extra = 0 $kidsClause AND (cast_text LIKE ? ESCAPE '!' OR director LIKE ? ESCAPE '!')
                 LIMIT 25
                 """.trimIndent(),
-                arrayOf("%$clean%", "%$clean%")
+                arrayOf("%$cleanEsc%", "%$cleanEsc%")
             ).use { c ->
                 val lower = clean.lowercase(Locale.ROOT)
                 while (c.moveToNext() && suggestions.size < limit) {
@@ -1307,7 +1407,7 @@ class StreamVaultDatabase(context: Context) :
         offset: Int = 0
     ): List<MediaItem> {
         val db = readableDatabase
-        val kidsClause = if (isKids) "AND " + ContentCertifications.kidsClause("m.certification") else ""
+        val kidsClause = if (isKids) "AND " + kidsFilterSql("m") else ""
 
         // Each condition is 1 when it matches; the sum is computed ONCE per row (not twice) and lets the BEST matches fill
         // the candidate pool. A title that has no genres yet (details not loaded) is matched by its provider category instead.
@@ -1406,9 +1506,54 @@ class StreamVaultDatabase(context: Context) :
     }
 
     /** Kids profiles may only open titles with a young-child rating that are not 18+ / Extras. */
+    private fun escapeLike(s: String): String =
+        s.replace("!", "!!").replace("%", "!%").replace("_", "!_")
+
+    private fun kidsFilterSql(alias: String = "m"): String {
+        val col = if (alias.isBlank()) "certification" else "$alias.certification"
+        val keyRef = if (alias.isBlank()) "media_items.dedup_key" else "$alias.dedup_key"
+        return "(${ContentCertifications.kidsClause(col)} OR EXISTS (SELECT 1 FROM kids_parent_allowlist ka WHERE ka.dedup_key = $keyRef))"
+    }
+
+    fun allowTitleForKids(dedupKey: String): Boolean {
+        if (dedupKey.isBlank()) return false
+        val restricted = readableDatabase.rawQuery(
+            "SELECT is_adult, is_extra FROM media_items WHERE dedup_key = ? LIMIT 1",
+            arrayOf(dedupKey)
+        ).use { c -> if (c.moveToFirst()) (c.getInt(0) == 1 || c.getInt(1) == 1) else true }
+        if (restricted) return false
+        val cv = ContentValues().apply {
+            put("dedup_key", dedupKey)
+            put("added_at", System.currentTimeMillis())
+        }
+        writableDatabase.insertWithOnConflict("kids_parent_allowlist", null, cv, SQLiteDatabase.CONFLICT_REPLACE)
+        return true
+    }
+
+    fun revokeTitleForKids(dedupKey: String) {
+        if (dedupKey.isBlank()) return
+        writableDatabase.delete("kids_parent_allowlist", "dedup_key = ?", arrayOf(dedupKey))
+    }
+
+    fun isParentAllowedForKids(dedupKey: String): Boolean {
+        if (dedupKey.isBlank()) return false
+        return readableDatabase.rawQuery(
+            "SELECT 1 FROM kids_parent_allowlist WHERE dedup_key = ? LIMIT 1",
+            arrayOf(dedupKey)
+        ).use { it.moveToFirst() }
+    }
+
+    fun getKidsParentAllowlist(): Set<String> {
+        val set = linkedSetOf<String>()
+        readableDatabase.rawQuery("SELECT dedup_key FROM kids_parent_allowlist ORDER BY added_at DESC", null).use { c ->
+            while (c.moveToNext()) set.add(c.getString(0))
+        }
+        return set
+    }
+
     fun isKidsAllowed(dedupKey: String): Boolean {
         readableDatabase.rawQuery(
-            "SELECT 1 FROM media_items m WHERE m.dedup_key = ? AND m.is_adult = 0 AND m.is_extra = 0 AND ${ContentCertifications.kidsClause("m.certification")}",
+            "SELECT 1 FROM media_items m WHERE m.dedup_key = ? AND m.is_adult = 0 AND m.is_extra = 0 AND ${kidsFilterSql("m")}",
             arrayOf(dedupKey)
         ).use { return it.moveToFirst() }
     }
@@ -1429,7 +1574,7 @@ class StreamVaultDatabase(context: Context) :
             val isExtra = c.getInt(1) == 1
             val kidsOk = c.getInt(2) == 1
             val cert = (c.getString(3) ?: "").trim().uppercase(Locale.ROOT)
-            val isKidsAllowed = !isAdult && !isExtra && kidsOk && cert in ContentCertifications.KIDS_CERTIFICATIONS
+            val isKidsAllowed = !isAdult && !isExtra && ((kidsOk && cert in ContentCertifications.KIDS_CERTIFICATIONS) || isParentAllowedForKids(dedupKey))
             return ItemAccessFlags(isAdult = isAdult, isExtra = isExtra, isKidsAllowed = isKidsAllowed)
         }
     }
@@ -1520,7 +1665,7 @@ class StreamVaultDatabase(context: Context) :
         val db = readableDatabase
         // Phase B Rule: Adult content NEVER appears in Continue Watching!
         val (sql, args) = if (profileId.isNotBlank()) {
-            val kidsClause = if (isKids) "AND " + ContentCertifications.kidsClause("m.certification") else ""
+            val kidsClause = if (isKids) "AND " + kidsFilterSql("m") else ""
             Pair(
                 """
                 SELECT m.*,
@@ -1542,7 +1687,7 @@ class StreamVaultDatabase(context: Context) :
                 arrayOf(profileId, limit.toString())
             )
         } else {
-            val kidsClause = if (isKids) "AND " + ContentCertifications.kidsClause("certification") else ""
+            val kidsClause = if (isKids) "AND " + kidsFilterSql("media_items") else ""
             Pair(
                 "SELECT * FROM media_items WHERE resume_position_ms > 15000 AND is_watched = 0 AND is_adult = 0 AND is_extra = 0 $kidsClause ORDER BY added_timestamp DESC LIMIT ?",
                 arrayOf(limit.toString())
@@ -1556,7 +1701,7 @@ class StreamVaultDatabase(context: Context) :
         val db = readableDatabase
         // Phase B Rule: Adult content NEVER appears in Watchlist
         val (sql, args) = if (profileId.isNotBlank()) {
-            val kidsClause = if (isKids) "AND " + ContentCertifications.kidsClause("m.certification") else ""
+            val kidsClause = if (isKids) "AND " + kidsFilterSql("m") else ""
             Pair(
                 """
                 SELECT m.*,
@@ -1576,7 +1721,7 @@ class StreamVaultDatabase(context: Context) :
                 arrayOf(profileId)
             )
         } else {
-            val kidsClause = if (isKids) "AND " + ContentCertifications.kidsClause("certification") else ""
+            val kidsClause = if (isKids) "AND " + kidsFilterSql("media_items") else ""
             Pair(
                 "SELECT * FROM media_items WHERE in_watchlist = 1 AND is_adult = 0 AND is_extra = 0 $kidsClause ORDER BY clean_title ASC",
                 emptyArray<String>()
@@ -1865,7 +2010,7 @@ class StreamVaultDatabase(context: Context) :
         if (keys.isEmpty()) return
         ensureCloudPendingTable()
         val db = writableDatabase
-        db.beginTransaction()
+        db.beginTransactionNonExclusive()
         try {
             for (k in keys) db.execSQL("INSERT OR IGNORE INTO cloud_upload_pending (dedup_key) VALUES (?)", arrayOf(k))
             db.setTransactionSuccessful()
@@ -1876,7 +2021,7 @@ class StreamVaultDatabase(context: Context) :
         if (keys.isEmpty()) return
         ensureCloudPendingTable()
         val db = writableDatabase
-        db.beginTransaction()
+        db.beginTransactionNonExclusive()
         try {
             for (k in keys) db.execSQL("DELETE FROM cloud_upload_pending WHERE dedup_key = ?", arrayOf(k))
             db.setTransactionSuccessful()
@@ -2109,7 +2254,7 @@ class StreamVaultDatabase(context: Context) :
     /** Latest added titles: last [days] days, newest first, at most [maxItems]; if fewer than [minItems], the newest [fillTo]. */
     fun getLatestAdded(mediaType: String, isKids: Boolean, days: Int = 14, maxItems: Int = 50, minItems: Int = 10, fillTo: Int = 30, group: String = "normal"): List<MediaItem> {
         val db = readableDatabase
-        val kidsClause = if (isKids) "AND " + ContentCertifications.kidsClause("certification") else ""
+        val kidsClause = if (isKids) "AND " + kidsFilterSql("media_items") else ""
         val cutoff = System.currentTimeMillis() / 1000 - days * 86400L
         val groupWhere = when (group) {
             "adult" -> "is_adult = 1"
@@ -2362,7 +2507,7 @@ class StreamVaultDatabase(context: Context) :
         val prof = getProfileById(id) ?: return false
         if (prof.isPrimary) return false // Primary profile cannot be deleted
 
-        db.beginTransaction()
+        db.beginTransactionNonExclusive()
         try {
             db.delete("profiles", "profile_id = ?", arrayOf(id))
             db.delete("profile_media_state", "profile_id = ?", arrayOf(id))
@@ -2412,9 +2557,10 @@ class StreamVaultDatabase(context: Context) :
     /** Removes titles, episodes and channels only: profiles, watchlists, watched marks and resume points stay. */
     fun clearTitlesOnly() {
         val db = writableDatabase
-        db.beginTransaction()
+        db.beginTransactionNonExclusive()
         try {
             db.delete("media_items", null, null)
+            runCatching { db.delete("media_fts", null, null) }
             db.delete("series_episodes", null, null)
             db.delete("live_channels", null, null)
             db.setTransactionSuccessful()
@@ -2425,9 +2571,11 @@ class StreamVaultDatabase(context: Context) :
 
     fun clearCatalog() {
         val db = writableDatabase
-        db.beginTransaction()
+        db.beginTransactionNonExclusive()
         try {
             db.delete("media_items", null, null)
+            runCatching { db.delete("media_fts", null, null) }
+            runCatching { db.delete("kids_parent_allowlist", null, null) }
             db.delete("series_episodes", null, null)
             db.delete("live_channels", null, null)
             db.delete("pinned_smart_rows", null, null)
@@ -2608,14 +2756,16 @@ class StreamVaultDatabase(context: Context) :
 }
 
 
-/** Lower-case words made only of letters and digits, separated by single spaces (same rule for stored text and typed text). */
+/** Lower-case accent-folded words made only of letters and digits, separated by single spaces. */
 internal fun searchWords(s: String): List<String> {
     val sb = StringBuilder(s.length)
     var i = 0
-    val n = java.text.Normalizer.normalize(s, java.text.Normalizer.Form.NFC).lowercase(Locale.ROOT)
+    val n = java.text.Normalizer.normalize(s, java.text.Normalizer.Form.NFD).lowercase(Locale.ROOT)
     while (i < n.length) {
         val cp = n.codePointAt(i)
-        sb.appendCodePoint(if (Character.isLetterOrDigit(cp)) cp else ' '.code)
+        if (Character.getType(cp) != Character.NON_SPACING_MARK.toInt()) {
+            sb.appendCodePoint(if (Character.isLetterOrDigit(cp)) cp else ' '.code)
+        }
         i += Character.charCount(cp)
     }
     return sb.toString().split(' ').filter { it.isNotEmpty() }

@@ -344,6 +344,17 @@ let currentMltHideWatched = false;
 
 let selectedDetailSeason = 1;
 
+function kidsAllowBtnHtml(item) {
+  const inKids = Boolean(currentActiveProfile && currentActiveProfile.isKids);
+  if (inKids || item.isAdult || item.isExtra) return '';
+  const allowed = Boolean(item.parentAllowedForKids);
+  return `
+    <button tabindex="0" id="detailKidsAllowBtn" class="btn tv-focusable detail-action-btn ${allowed ? 'btn-watched-active' : ''}" onclick="toggleKidsAllowlist(${jsArg(item.dedupKey)})" onfocus="playNavSound()">
+      ${allowed ? '✓ Allowed in Kids' : 'Allow in Kids'}
+    </button>
+  `;
+}
+
 function getDetailActionButtonsHtml(item) {
   const isWatched = Boolean(item.isWatched);
   const hasResume = (item.resumePositionMs && item.resumePositionMs > 30000 && !isWatched);
@@ -374,6 +385,7 @@ function getDetailActionButtonsHtml(item) {
         <button tabindex="0" id="detailWatchedBtn" class="btn tv-focusable detail-action-btn ${isWatched ? 'btn-watched-active' : ''}" onclick="toggleWatchedCoupled(${jsArg(item.dedupKey)})" onfocus="playNavSound()">
           ${isWatched ? '✓ Watched' : 'Mark Watched'}
         </button>
+        ${kidsAllowBtnHtml(item)}
         ${hasResume ? `<span style="font-size:12px;color:var(--theme-border);font-weight:700;margin-left:4px;">(at ${resumeTimeStr})</span>` : ''}
       </div>
     `;
@@ -399,6 +411,7 @@ function getDetailActionButtonsHtml(item) {
       <button tabindex="0" id="detailWatchedBtn" class="btn tv-focusable detail-action-btn ${isWatched ? 'btn-watched-active' : ''}" onclick="toggleWatchedCoupled(${jsArg(item.dedupKey)})" onfocus="playNavSound()">
         ${isWatched ? '✓ Watched' : 'Mark Watched'}
       </button>
+      ${kidsAllowBtnHtml(item)}
       ${hasResume ? `<span style="font-size:12px;color:var(--theme-border);font-weight:700;margin-left:4px;">(at ${resumeTimeStr})</span>` : ''}
       ${(item.versions && item.versions.length > 1) ? `
         <div id="detailVersionsContainer" style="display:flex;gap:8px;align-items:center;width:100%;margin-top:6px;flex-wrap:wrap;">
@@ -877,6 +890,32 @@ async function toggleWatchedCoupled(dedupKey) {
         await refreshMltStrip(dedupKey);
       }
     }
+  } catch (_) {}
+}
+
+async function toggleKidsAllowlist(dedupKey) {
+  playNavSound();
+  const nextAllowed = !(selectedDetailItem && selectedDetailItem.parentAllowedForKids);
+  try {
+    const res = await fetch('/api/kids/allowlist', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ dedupKey, allowed: nextAllowed })
+    });
+    const d = await res.json().catch(() => ({}));
+    if (!d.ok) {
+      showToast(d.error || 'Could not update Kids allowlist');
+      return;
+    }
+    if (selectedDetailItem && selectedDetailItem.dedupKey === dedupKey) {
+      selectedDetailItem.parentAllowedForKids = Boolean(d.allowed);
+    }
+    const btn = document.getElementById('detailKidsAllowBtn');
+    if (btn) {
+      btn.innerText = d.allowed ? '✓ Allowed in Kids' : 'Allow in Kids';
+      btn.classList.toggle('btn-watched-active', Boolean(d.allowed));
+    }
+    showToast(d.allowed ? '✓ Title allowed for Kids profiles' : 'Removed from Kids allowlist');
   } catch (_) {}
 }
 

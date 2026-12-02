@@ -154,9 +154,15 @@ class PackApplier(private val db: StreamVaultDatabase, private val packDbFile: F
                 put("is_enriched", 1)
                 put("pack_applied", 1)
                 // search text: title, cast, director, genres (word-start matching; plot is not searched)
-                put("search_blob", buildSearchBlob(item.cleanTitle, item.rawTitle, cast.replace('|', ' '), director, genres.replace('|', ' ')))
+                val sbText = buildSearchBlob(item.cleanTitle, item.rawTitle, cast.replace('|', ' '), director, genres.replace('|', ' '))
+                put("search_blob", sbText)
             }
             wdb.update("media_items", cv, "dedup_key = ?", arrayOf(item.dedupKey))
+            runCatching {
+                val sbText = cv.getAsString("search_blob") ?: ""
+                wdb.delete("media_fts", "dedup_key = ?", arrayOf(item.dedupKey))
+                wdb.execSQL("INSERT INTO media_fts(dedup_key, search_text) VALUES (?, ?)", arrayOf(item.dedupKey, sbText))
+            }
             return true
         }
     }
