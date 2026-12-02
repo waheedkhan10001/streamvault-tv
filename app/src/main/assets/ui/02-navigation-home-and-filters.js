@@ -927,24 +927,23 @@ async function executeFilterQuery(append = false) {
     }
     grid.innerHTML = items.map((m) => renderPosterCard(m)).join('');
 
-    // Attach scroll listener to both grid and viewport for smooth infinite scrolling and gapless upward restoration
-    const onGridViewportScroll = () => {
-      const vp = document.getElementById('mainViewport');
-      const gTop = grid.scrollTop || 0;
-      const vTop = vp ? vp.scrollTop : 0;
-      const spacerBottom = getTopSpacerHeight(grid) + getGridRowHeight(grid) * 2;
-      if ((grid.scrollTop + grid.clientHeight >= grid.scrollHeight - 600) || (vp && vp.scrollTop + vp.clientHeight >= vp.scrollHeight - 600)) {
+    // Attach scroll listener for smooth infinite scrolling and gapless upward window restoration
+    let lastGridScrollTop = 0;
+    grid.onscroll = () => {
+      const curTop = grid.scrollTop || 0;
+      const scrollingUp = curTop < lastGridScrollTop;
+      lastGridScrollTop = curTop;
+      if (curTop + grid.clientHeight >= grid.scrollHeight - 600) {
         if (hasMoreFilterResults && !isLoadingMoreFilter) {
           executeFilterQuery(true);
         }
-      }
-      if (windowStartIdx > 0 && (gTop <= spacerBottom || vTop <= spacerBottom)) {
-        restorePreviousGridWindow();
+      } else if (scrollingUp && windowStartIdx > 0) {
+        const spacerBottom = getTopSpacerHeight(grid) + getGridRowHeight(grid) * 2;
+        if (curTop <= spacerBottom) {
+          restorePreviousGridWindow();
+        }
       }
     };
-    grid.onscroll = onGridViewportScroll;
-    const vpEl = document.getElementById('mainViewport');
-    if (vpEl) vpEl.onscroll = onGridViewportScroll;
   } catch (err) {
     if (countLbl) countLbl.innerText = 'Search error';
     isLoadingMoreFilter = false; pendingFilterDownFrom = null; pendingFilterDownCount = 0;

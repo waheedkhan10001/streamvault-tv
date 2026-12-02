@@ -222,14 +222,13 @@
   }
   .status-dot { width: 7px; height: 7px; border-radius: 50%; background: var(--green); display: inline-block; margin-right: 6px; }
 
-  /* Main Viewport (safe overscan bottom cushion so TMDB attribution & lower cards never clip) */
+  /* Main Viewport */
   .viewport {
     flex: 1; height: 100vh; overflow-y: auto; position: relative;
     scroll-behavior: auto; background: var(--bg);
-    padding-bottom: 44px; box-sizing: border-box;
   }
   #settingsAboutCard {
-    margin-bottom: 24px;
+    margin-bottom: 40px;
     flex-shrink: 0;
   }
   /* Catalog loading strip (small, quiet, never takes focus) */
