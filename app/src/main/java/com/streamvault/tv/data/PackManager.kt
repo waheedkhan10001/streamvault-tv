@@ -210,6 +210,53 @@ class PackManager(private val context: Context, private val prefs: PreferencesMa
         }
     }
 
+    /**
+     * Pulls incremental high-confidence metadata updates published since [sinceMs]
+     * from GET /api/pack/delta so existing TVs stay current without re-downloading the full pack (#38).
+     */
+    fun fetchAndApplyDelta(db: StreamVaultDatabase, sinceMs: Long = 0L): Int {
+        val token = prefs.getAuthToken()?.takeIf { it.isNotBlank() } ?: return 0
+        val url = "${prefs.getCloudSyncBaseUrl()}/api/pack/delta?since=${sinceMs.coerceAtLeast(0L)}"
+        return runCatching {
+            get(url, token).use { resp ->
+                if (!resp.isSuccessful) return@use 0
+                val body = resp.body?.string() ?: return@use 0
+                val arr = JSONObject(body).optJSONArray("items") ?: return@use 0
+                var updated = 0
+                for (i in 0 until arr.length()) {
+                    val o = arr.optJSONObject(i) ?: continue
+                    val key = o.optString("enrichmentKey", "").trim()
+                    if (key.isBlank()) continue
+                    val tmdbId = o.optInt("tmdbId", 0)
+                    val cert = o.optString("certification", "").trim().uppercase()
+                    val rating = o.optDouble("rating", 0.0)
+                    val votes = o.optInt("voteCount", 0)
+                    val kidsOk = if (o.optInt("kidsOk", 0) == 1 && cert in ContentCertifications.KIDS_CERTIFICATIONS) 1 else 0
+                    val wdb = db.writableDatabase
+                    val cv = android.content.ContentValues().apply {
+                        if (tmdbId > 0) put("tmdb_id", tmdbId)
+                        if (o.optString("imdbId").isNotBlank()) put("imdb_id", o.optString("imdbId"))
+                        if (rating > 0.0) put("rating", rating)
+                        if (votes > 0) put("vote_count", votes)
+                        if (cert.isNotBlank()) put("certification", cert)
+                        put("kids_ok", kidsOk)
+                        if (o.optString("plot").isNotBlank()) put("plot", o.optString("plot"))
+                        if (o.optString("director").isNotBlank()) put("director", o.optString("director"))
+                        if (o.optInt("runtimeMins", 0) > 0) put("runtime_mins", o.optInt("runtimeMins"))
+                        if (o.optString("backdropPath").startsWith("/")) {
+                            put("backdrop_url", "https://image.tmdb.org/t/p/w780${o.optString("backdropPath")}")
+                        }
+                    }
+                    if (cv.size() > 0) {
+                        val rows = wdb.update("media_items", cv, "dedup_key = ?", arrayOf(key))
+                        if (rows > 0) updated++
+                    }
+                }
+                updated
+            }
+        }.getOrDefault(0)
+    }
+
     /** Poster bytes for a title row (poster_off / poster_len from the database), read straight from the pack file. */
     @Volatile private var postersBase = -1L
     fun readPoster(posterOff: Long, posterLen: Int): ByteArray? {

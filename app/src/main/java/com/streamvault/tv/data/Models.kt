@@ -2,6 +2,7 @@ package com.streamvault.tv.data
 
 import org.json.JSONArray
 import org.json.JSONObject
+import java.util.Locale
 
 enum class MediaType {
     MOVIE,
@@ -35,8 +36,14 @@ data class XtreamCredentials(
     val hiddenLanguages: Set<String> = emptySet(),
     val preferredSubtitleLanguages: List<String> = listOf("en", "ur", "hi", "ar")
 ) {
+    val isM3uUrl: Boolean
+        get() {
+            val lower = serverUrl.trim().lowercase(Locale.ROOT)
+            return lower.endsWith(".m3u") || lower.endsWith(".m3u8") || lower.contains("type=m3u")
+        }
+
     val isConfigured: Boolean
-        get() = serverUrl.isNotBlank() && username.isNotBlank() && password.isNotBlank()
+        get() = serverUrl.isNotBlank() && (isM3uUrl || (username.isNotBlank() && password.isNotBlank()))
 
     val normalizedServerUrl: String
         get() {
@@ -70,6 +77,51 @@ object ContentCertifications {
 
     /** Titles that have not been through the pack yet fall back to their own age rating (US list above). */
     fun kidsOkFromCertification(cert: String): Int = if (cert.trim().uppercase() in KIDS_CERTIFICATIONS) 1 else 0
+
+    private val REGION_ALL_AGES_MAP: Map<String, Map<String, String>> = mapOf(
+        "US" to mapOf("G" to "G", "TV-Y" to "TV-Y", "TV-G" to "TV-G", "AL" to "G", "TP" to "G"),
+        "GB" to mapOf("U" to "U", "UK U" to "U"),
+        "UK" to mapOf("U" to "U", "UK U" to "U"),
+        "DE" to mapOf("0" to "FSK 0", "FSK 0" to "FSK 0", "FSK0" to "FSK 0"),
+        "AU" to mapOf("G" to "AU G", "AU G" to "AU G"),
+        "CA" to mapOf("G" to "CA G", "CA G" to "CA G", "C" to "G"),
+        "IN" to mapOf("U" to "IN U", "IN U" to "IN U"),
+        "NL" to mapOf("AL" to "NL AL", "NL AL" to "NL AL"),
+        "FR" to mapOf("U" to "U", "TP" to "U"),
+        "IE" to mapOf("G" to "G"),
+        "NZ" to mapOf("G" to "G"),
+        "BR" to mapOf("L" to "G"),
+        "ES" to mapOf("APTA" to "G", "A" to "G", "TP" to "G"),
+        "IT" to mapOf("T" to "G"),
+        "KR" to mapOf("ALL" to "G", "전체관람가" to "G"),
+        "JP" to mapOf("G" to "G"),
+        "SE" to mapOf("BTL" to "G", "A" to "G"),
+        "NO" to mapOf("A" to "G"),
+        "DK" to mapOf("A" to "G"),
+        "FI" to mapOf("S" to "G"),
+        "MX" to mapOf("AA" to "G"),
+        "SG" to mapOf("G" to "G")
+    )
+
+    private val PRESCHOOL_CAT_REGEX = Regex("""(?i)\b(?:preschool|nursery|toddler|baby\s*tv|cbeebies|nick\s*jr|disney\s*junior)\b""")
+    private val MATURE_GENRE_REGEX = Regex("""(?i)\b(?:horror|thriller|crime|war|mystery)\b""")
+
+    /** Maps a regional certification from 20+ TMDB regions onto a canonical all-ages rating in [KIDS_CERTIFICATIONS], or null. */
+    fun normalizeAllAgesCertification(region: String, rawCert: String): String? {
+        val reg = region.trim().uppercase(Locale.ROOT)
+        val cert = rawCert.trim().uppercase(Locale.ROOT)
+        if (cert.isBlank()) return null
+        if (cert in KIDS_CERTIFICATIONS) return cert
+        return REGION_ALL_AGES_MAP[reg]?.get(cert)
+    }
+
+    /** Conservative fallback: only explicit preschool/toddler categories with no mature genres receive "G". */
+    fun inferKidsFallbackCert(categoryName: String, genresText: String, isAdult: Boolean): String? {
+        if (isAdult) return null
+        if (!PRESCHOOL_CAT_REGEX.containsMatchIn(categoryName)) return null
+        if (MATURE_GENRE_REGEX.containsMatchIn(genresText)) return null
+        return "G"
+    }
 }
 
 data class UserProfile(
@@ -166,7 +218,7 @@ data class MediaItem(
     val qualityBadges: List<String> = emptyList(),
     val hasEmbeddedSubtitles: Boolean = false,
     val embeddedSubtitleLanguages: List<String> = emptyList(),
-    val hasOnlineSubtitles: Boolean = true,
+    val hasOnlineSubtitles: Boolean = false,
     val embeddedAudioLanguages: List<String> = emptyList(),
     val categoryId: String = "",
     val categoryName: String = "",
@@ -178,6 +230,7 @@ data class MediaItem(
     val resumePositionMs: Long = 0L,
     val durationMs: Long = 0L,
     val isAdult: Boolean = false,
+    val isExtra: Boolean = false,
     val certification: String = "",
     val ratingSource: String = "",
     val userRating: Double = 0.0,
@@ -252,7 +305,8 @@ data class SuperFilterState(
     val serverCategoryId: String? = null,
     val actorFilter: String? = null,
     val directorFilter: String? = null,
-    val sortBy: SortOption = SortOption.NEWLY_ADDED
+    val sortBy: SortOption = SortOption.NEWLY_ADDED,
+    val minVotes: Int = 0
 ) {
     val activeFilterCount: Int
         get() {
@@ -269,6 +323,7 @@ data class SuperFilterState(
             if (serverCategoryId != null) count++
             if (actorFilter != null) count++
             if (directorFilter != null) count++
+            if (minVotes > 0) count++
             return count
         }
 
@@ -313,6 +368,7 @@ data class SuperFilterState(
         if (actorFilter != null) put("actorFilter", actorFilter)
         if (directorFilter != null) put("directorFilter", directorFilter)
         put("sortBy", sortBy.name)
+        if (minVotes > 0) put("minVotes", minVotes)
     }
 
     companion object {
@@ -352,7 +408,8 @@ data class SuperFilterState(
                 directorFilter = obj.optString("directorFilter").takeIf { it.isNotBlank() },
                 sortBy = runCatching {
                     SortOption.valueOf(obj.optString("sortBy", "NEWLY_ADDED"))
-                }.getOrDefault(SortOption.NEWLY_ADDED)
+                }.getOrDefault(SortOption.NEWLY_ADDED),
+                minVotes = obj.optInt("minVotes", 0)
             )
         }
     }
@@ -371,7 +428,11 @@ data class SubtitleTrackItem(
     val languageName: String,
     val isEmbedded: Boolean,
     val downloadUrl: String = "",
-    val format: String = "srt"
+    val format: String = "srt",
+    val releaseName: String = "",
+    val isHearingImpaired: Boolean = false,
+    val downloadCount: Int = 0,
+    val sourceProvider: String = "wyzie"
 )
 
 data class SyncProgressState(

@@ -144,6 +144,8 @@ class PreferencesManager(context: Context) {
             .remove("parental_pin_salt")
             .remove("pin_failed_attempts")
             .remove("pin_lockout_until")
+            .remove("pin_lockout_mono_until")
+            .remove("pin_lockout_mono_ref")
             .apply()
         adultVaultUnlockedSession.set(false)
         extrasUnlockedSession.set(false)
@@ -186,6 +188,52 @@ class PreferencesManager(context: Context) {
         prefs.edit().putString("active_profile_id", profileId.trim()).apply()
     }
 
+    // --- Subtitle timing offset per movie / episode (#19) ---
+    fun getSubtitleOffsetMs(key: String): Long {
+        if (key.isBlank()) return 0L
+        return prefs.getLong("sub_offset_ms_$key", 0L)
+    }
+
+    fun setSubtitleOffsetMs(key: String, offsetMs: Long) {
+        if (key.isBlank()) return
+        if (offsetMs == 0L) {
+            prefs.edit().remove("sub_offset_ms_$key").apply()
+        } else {
+            prefs.edit().putLong("sub_offset_ms_$key", offsetMs).apply()
+        }
+    }
+
+    // --- Per-profile audio & subtitle language preference (#25) ---
+    fun getProfilePreferredAudioLang(profileId: String): String {
+        if (profileId.isBlank()) return ""
+        return prefs.getString("prof_audio_lang_$profileId", "") ?: ""
+    }
+
+    fun setProfilePreferredAudioLang(profileId: String, lang: String) {
+        if (profileId.isBlank()) return
+        prefs.edit().putString("prof_audio_lang_$profileId", lang.trim()).apply()
+    }
+
+    fun getProfilePreferredSubLang(profileId: String): String {
+        if (profileId.isBlank()) return ""
+        return prefs.getString("prof_sub_lang_$profileId", "") ?: ""
+    }
+
+    fun setProfilePreferredSubLang(profileId: String, lang: String) {
+        if (profileId.isBlank()) return
+        prefs.edit().putString("prof_sub_lang_$profileId", lang.trim()).apply()
+    }
+
+    fun getProfileSubtitlesDisabled(profileId: String): Boolean {
+        if (profileId.isBlank()) return false
+        return prefs.getBoolean("prof_sub_disabled_$profileId", false)
+    }
+
+    fun setProfileSubtitlesDisabled(profileId: String, disabled: Boolean) {
+        if (profileId.isBlank()) return
+        prefs.edit().putBoolean("prof_sub_disabled_$profileId", disabled).apply()
+    }
+
     fun getRecentSearches(profileId: String = ""): List<String> {
         val key = if (profileId.isNotBlank()) "recent_searches_$profileId" else "recent_searches"
         val raw = prefs.getString(key, "") ?: ""
@@ -226,12 +274,11 @@ class PreferencesManager(context: Context) {
         return salt
     }
 
-    private fun hashPin(pin: String): String {
-        val salt = getPinSalt()
-        val md = java.security.MessageDigest.getInstance("SHA-256")
-        val bytes = md.digest("$pin:$salt".toByteArray(Charsets.UTF_8))
-        return bytes.joinToString("") { "%02x".format(it) }
-    }
+    private fun hashPin(pin: String): String =
+        PinCrypto.hashPinPbkdf2(pin, getPinSalt())
+
+    private fun currentElapsedMs(): Long =
+        runCatching { android.os.SystemClock.elapsedRealtime() }.getOrDefault(System.currentTimeMillis())
 
     fun hasCustomParentalPin(): Boolean {
         val hash = prefs.getString("parental_pin_hash", null)
@@ -242,28 +289,51 @@ class PreferencesManager(context: Context) {
 
     fun getPinHash(): String? = prefs.getString("parental_pin_hash", null)
 
-    fun getPinLockoutUntil(): Long = prefs.getLong("pin_lockout_until", 0L)
+    fun isPinLockedOut(): Boolean {
+        val monoNow = currentElapsedMs()
+        val monoRef = prefs.getLong("pin_lockout_mono_ref", -1L)
+        val monoUntil = prefs.getLong("pin_lockout_mono_until", 0L)
+        if (monoUntil > 0L && monoRef >= 0L && monoNow >= monoRef) {
+            return monoNow < monoUntil
+        }
+        return System.currentTimeMillis() < prefs.getLong("pin_lockout_until", 0L)
+    }
+
+    fun getPinLockoutUntil(): Long {
+        if (!isPinLockedOut()) return 0L
+        val wallUntil = prefs.getLong("pin_lockout_until", 0L)
+        return if (wallUntil > System.currentTimeMillis()) wallUntil else (System.currentTimeMillis() + 60_000L)
+    }
 
     fun verifyParentalPin(inputPin: String): Boolean {
-        val failedAttempts = prefs.getInt("pin_failed_attempts", 0)
-        val lockoutUntil = prefs.getLong("pin_lockout_until", 0L)
-        val now = System.currentTimeMillis()
-        if (now < lockoutUntil) return false
+        if (isPinLockedOut()) return false
 
         val storedHash = prefs.getString("parental_pin_hash", null)
-        if (storedHash.isNullOrBlank()) {
-            return false
-        }
-        val inputHash = hashPin(inputPin.trim())
+        if (storedHash.isNullOrBlank()) return false
 
-        if (inputHash == storedHash) {
-            prefs.edit().putInt("pin_failed_attempts", 0).putLong("pin_lockout_until", 0L).apply()
+        val trimmed = inputPin.trim()
+        val salt = getPinSalt()
+        val (matched, needsUpgrade) = PinCrypto.verifyPin(trimmed, salt, storedHash)
+
+        if (matched) {
+            val editor = prefs.edit()
+                .putInt("pin_failed_attempts", 0)
+                .putLong("pin_lockout_until", 0L)
+                .putLong("pin_lockout_mono_until", 0L)
+                .putLong("pin_lockout_mono_ref", -1L)
+            if (needsUpgrade) {
+                editor.putString("parental_pin_hash", PinCrypto.hashPinPbkdf2(trimmed, salt))
+            }
+            editor.commit()
             return true
         } else {
-            val newAttempts = failedAttempts + 1
-            val editor = prefs.edit().putInt("pin_failed_attempts", newAttempts)
-            if (newAttempts >= 5) {
-                editor.putLong("pin_lockout_until", now + 60_000L) // 60s cooldown
+            val failedAttempts = prefs.getInt("pin_failed_attempts", 0) + 1
+            val editor = prefs.edit().putInt("pin_failed_attempts", failedAttempts)
+            if (failedAttempts >= 5) {
+                val monoNow = currentElapsedMs()
+                editor.putLong("pin_lockout_mono_ref", monoNow)
+                    .putLong("pin_lockout_mono_until", monoNow + 60_000L)
+                    .putLong("pin_lockout_until", System.currentTimeMillis() + 60_000L)
             }
             editor.apply()
             return false
@@ -271,37 +341,46 @@ class PreferencesManager(context: Context) {
     }
 
     fun setParentalPin(currentPin: String?, newPin: String): Boolean {
-        if (newPin.trim().length != 4) return false
+        val clean = newPin.trim()
+        if (clean.length != 4 || !clean.all { it.isDigit() }) return false
         if (hasCustomParentalPin()) {
             if (currentPin == null || !verifyParentalPin(currentPin)) return false
         }
-        val newHash = hashPin(newPin.trim())
+        val newHash = hashPin(clean)
         return prefs.edit()
             .putString("parental_pin_hash", newHash)
             .putInt("pin_failed_attempts", 0)
             .putLong("pin_lockout_until", 0L)
+            .putLong("pin_lockout_mono_until", 0L)
+            .putLong("pin_lockout_mono_ref", -1L)
             .commit()
     }
 
-    fun restorePinHash(hash: String?, salt: String? = null) {
-        if (hash.isNullOrBlank()) return
-        val editor = prefs.edit().putString("parental_pin_hash", hash)
+    fun restorePinHash(hash: String?, salt: String? = null): Boolean {
+        if (hash.isNullOrBlank() || hasCustomParentalPin() || !PinCrypto.isValidPinHash(hash)) return false
+        val editor = prefs.edit().putString("parental_pin_hash", hash.trim().lowercase())
         if (!salt.isNullOrBlank()) {
-            editor.putString("parental_pin_salt", salt)
+            editor.putString("parental_pin_salt", salt.trim())
         }
         editor.putInt("pin_failed_attempts", 0)
             .putLong("pin_lockout_until", 0L)
-            .apply()
+            .putLong("pin_lockout_mono_until", 0L)
+            .putLong("pin_lockout_mono_ref", -1L)
+            .commit()
+        return true
     }
 
     fun resetParentalPinWithAuth(newPin: String): Boolean {
-        if (newPin.trim().length != 4) return false
-        val newHash = hashPin(newPin.trim())
+        val clean = newPin.trim()
+        if (clean.length != 4 || !clean.all { it.isDigit() }) return false
+        val newHash = hashPin(clean)
         prefs.edit()
             .putString("parental_pin_hash", newHash)
             .putInt("pin_failed_attempts", 0)
             .putLong("pin_lockout_until", 0L)
-            .apply()
+            .putLong("pin_lockout_mono_until", 0L)
+            .putLong("pin_lockout_mono_ref", -1L)
+            .commit()
         return true
     }
 

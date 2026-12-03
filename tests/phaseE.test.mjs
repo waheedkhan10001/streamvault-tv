@@ -36,6 +36,22 @@ function createMockD1() {
                 const key = args[0];
                 return tables.rate_limits.find(r => r.key === key) || null;
               }
+              if (normalized.startsWith('INSERT INTO rate_limits')) {
+                const [key, resetAt, nowTs] = args;
+                const existing = tables.rate_limits.find(r => r.key === key);
+                if (!existing) {
+                  const rec = { key, count: 1, reset_at: resetAt };
+                  tables.rate_limits.push(rec);
+                  return { count: 1 };
+                }
+                if (existing.reset_at <= (nowTs || Date.now())) {
+                  existing.count = 1;
+                  existing.reset_at = resetAt;
+                } else {
+                  existing.count++;
+                }
+                return { count: existing.count };
+              }
               if (normalized.includes('FROM sessions s') && normalized.includes('token_hash =')) {
                 const tokenHash = args[0];
                 const s = tables.sessions.find(x => x.token_hash === tokenHash);
@@ -652,8 +668,8 @@ async function runPhaseETests() {
     assert.equal(gradleKts.includes('compose = true'), false, 'compose = true must be removed');
     assert.equal(gradleKts.includes('composeOptions'), false, 'composeOptions block must be removed');
     assert.equal(gradleKts.includes('androidx.compose'), false, 'androidx.compose dependencies must be removed');
-    assert.equal(gradleKts.includes('coil-compose'), false, 'coil-compose must be replaced with standard coil');
-    assert.ok(gradleKts.includes('io.coil-kt:coil:2.6.0'), 'Standard coil must be included');
+    assert.equal(gradleKts.includes('coil-compose'), false, 'coil-compose must be removed');
+    assert.equal(gradleKts.includes('io.coil-kt:coil'), false, 'Dead Coil dependency must be removed');
 
     console.log('  ✓ PASS: Compose files deleted and dependencies cleanly purged from app/build.gradle.kts.\n');
   }
@@ -744,8 +760,24 @@ async function runPhaseETests() {
     console.log('  ✓ PASS: Worker AES_SECRET 500 rejection and verified account password PIN reset enforced.\n');
   }
 
+  // 14. Security & Sync regressions (#2, #45, #46, #47, #48)
+  {
+    const fsPromises = await import('node:fs/promises');
+    const ui01 = await fsPromises.readFile('app/src/main/assets/ui/01-start-sign-in-and-latest.js', 'utf8');
+    const ui02 = await fsPromises.readFile('app/src/main/assets/ui/02-navigation-home-and-filters.js', 'utf8');
+    const ui04 = await fsPromises.readFile('app/src/main/assets/ui/04-pins-profile-menu-and-cloud-sign-in.js', 'utf8');
+    const ui05 = await fsPromises.readFile('app/src/main/assets/ui/05-profiles-detail-and-more-like-this.js', 'utf8');
+    const gradleKts = await fsPromises.readFile('app/build.gradle.kts', 'utf8');
+    assert.ok(gradleKts.includes('CLOUD_BASE_URL') && gradleKts.includes('cloudBase'), 'build.gradle.kts must support -PcloudBase (#2)');
+    assert.ok(ui01.includes('isTrustedApi'), 'fetch wrapper must only attach Bearer token to /api/* or CLOUD_SYNC_BASE (#48)');
+    assert.ok(!ui02.includes('onclick="selectFilterYear(2010)"'), '2010s chip in 18+ filter must use selectFilterDecade(2010) (#45)');
+    assert.ok(ui04.includes('sv_sync_item_ts') && ui04.includes('getLastSyncTimestamp(profileId = null)') && ui04.includes('itemData.isWatched !== undefined'), 'ProfileSyncManager must isolate watermarks, guard newer-wins, and pull isWatched (#47)');
+    assert.ok(ui05.includes('profileId: createdId'), 'confirmCreateProfile must forward local profileId to cloud (#46)');
+    console.log('  ✓ PASS: -PcloudBase, fetch token scoping, 2010s filter, per-profile sync & profileId checks passed.');
+  }
+
   console.log('====================================================');
-  console.log('  ALL PHASE E ASSERTIONS PASSED (13/13)');
+  console.log('  ALL PHASE E ASSERTIONS PASSED (14/14)');
   console.log('====================================================');
 }
 

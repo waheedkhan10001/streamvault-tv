@@ -103,7 +103,9 @@
   }
   .tv-focusable:focus, .tv-focusable.tv-focused {
     border-color: #FFFFFF !important;
-    box-shadow: 0 0 0 2px var(--red), 0 8px 24px rgba(var(--theme-deep-rgb), 0.45) !important;
+    outline: 2.5px solid #FFFFFF;
+    outline-offset: 1px;
+    box-shadow: 0 0 0 4px var(--theme-accent), 0 8px 24px rgba(var(--theme-deep-rgb), 0.55) !important;
     transform: scale(1.06) !important;
     z-index: 10;
   }
@@ -225,6 +227,10 @@
     flex: 1; height: 100vh; overflow-y: auto; position: relative;
     scroll-behavior: auto; background: var(--bg);
   }
+  #settingsAboutCard {
+    margin-bottom: 40px;
+    flex-shrink: 0;
+  }
   /* Catalog loading strip (small, quiet, never takes focus) */
   #catalogStrip {
     position: fixed; top: 0; left: 220px; right: 0; height: 22px; z-index: 40;
@@ -334,7 +340,7 @@
     width: 154px; flex-shrink: 0; display: flex; flex-direction: column;
     border-radius: 12px; padding: 4px; border: 2px solid transparent;
     transition: transform 0.16s cubic-bezier(0.2, 0.9, 0.3, 1), border-color 0.12s ease;
-    will-change: transform; position: relative;
+    position: relative;
     contain: layout style;
   }
   .poster-card.tv-focusable:hover,
@@ -839,7 +845,6 @@
     font-size: 18px; font-weight: 900; z-index: 15;
     opacity: 0; transition: opacity 0.18s ease; pointer-events: none;
     box-shadow: 0 12px 32px rgba(0,0,0,0.8);
-    backdrop-filter: blur(8px);
     text-align: center;
     line-height: 1.1;
   }

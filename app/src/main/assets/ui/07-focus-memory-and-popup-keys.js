@@ -924,12 +924,29 @@ tvScrollIntoView(options[idx - 1], { block: 'nearest' });
           if (activeTab) { activeTab.focus(); playNavSound(); return true; }
         }
       } else if (key === 'ArrowDown') {
+        if (idx >= cards.length - 4 && window.liveHasMore && !window.liveLoadingMore) {
+          fetchLiveChannels(false, true);
+        }
         if (idx + 2 < cards.length) {
           const downBtn = cards[idx + 2]?.querySelector('button.tv-focusable');
           if (downBtn) { downBtn.focus(); playNavSound();tvScrollIntoView(downBtn, { block: 'nearest' }); return true; }
         }
+        const loadMoreBtn = document.getElementById('btnLoadMoreLive');
+        if (loadMoreBtn) { loadMoreBtn.focus(); playNavSound(); tvScrollIntoView(loadMoreBtn, { block: 'nearest' }); return true; }
         return true;
       }
+    }
+    return true;
+  }
+
+  if (current.id === 'btnLoadMoreLive') {
+    if (key === 'ArrowUp') {
+      const cards = document.querySelectorAll('#liveGrid .live-channel-card button.tv-focusable');
+      const last = cards.length ? cards[cards.length - 1] : null;
+      if (last) { last.focus(); playNavSound(); tvScrollIntoView(last, { block: 'nearest' }); return true; }
+    } else if (key === 'ArrowLeft') {
+      const activeNav = getActiveSidebarElement();
+      if (activeNav) { activeNav.focus(); playNavSound(); return true; }
     }
     return true;
   }
@@ -1368,7 +1385,8 @@ tvScrollIntoView(cards[idx - cols], { block: 'nearest' });
             const restored = restorePreviousGridWindow();
             if (restored) {
               const freshCards = Array.from(grid.querySelectorAll('.poster-card'));
-              const targetIdx = Math.max(0, Math.min(freshCards.length - 1, (BATCH_SIZE - cols) + (idx % cols)));
+              const restoredCount = typeof restored === 'number' ? restored : BATCH_SIZE;
+              const targetIdx = Math.max(0, Math.min(freshCards.length - 1, (restoredCount - cols) + (idx % cols)));
               if (freshCards[targetIdx]) {
                 freshCards[targetIdx].focus();
                 playNavSound();

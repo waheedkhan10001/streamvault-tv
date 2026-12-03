@@ -45,8 +45,10 @@ class AppApiRouter(
         // /api/playlists*, /api/save-credentials, /api/sync-now, /api/profiles* return 401 when there is no session.
         val isProtected = path.startsWith("/api/playlists") ||
                 path == "/api/save-credentials" ||
+                path == "/api/verify-credentials" ||
                 path == "/api/sync-now" ||
                 path == "/api/clear-playlist" ||
+                path.startsWith("/api/kids/allowlist") ||
                 path.startsWith("/api/profiles")
 
         if (isProtected && !hasSession) {
@@ -89,8 +91,10 @@ class AppApiRouter(
                 method == "GET" && path == "/api/probe-versions" -> handleProbeVersions(queryParams)
                 method == "GET" && path == "/api/related" -> handleGetRelated(queryParams)
 
-                // 9. Live TV
+                // 9. Live TV & EPG (#41)
                 method == "GET" && path == "/api/live" -> handleGetLive(queryParams)
+                method == "GET" && path == "/api/epg" -> handleGetEpg(queryParams)
+                method == "POST" && path == "/api/epg/refresh" -> handleRefreshEpg(bodyStr)
                 method == "POST" && path == "/api/diag/js" -> handleDiagFromScreen(bodyStr)
                 method == "GET" && path == "/api/latest" -> handleGetLatest()
                 method == "POST" && path == "/api/live/favorite" -> handleToggleLiveFavorite(bodyStr)
@@ -105,6 +109,7 @@ class AppApiRouter(
                 method == "POST" && (path == "/api/parental-pin" || path == "/api/parental-control") -> handleParentalPin(bodyStr)
 
                 // 12. Save Credentials & Trigger Sync
+                method == "POST" && path == "/api/verify-credentials" -> handleVerifyCredentials(bodyStr)
                 method == "POST" && path == "/api/save-credentials" -> handleSaveCredentials(bodyStr)
 
                 // 12b. Stream address (built here so the password never leaves the TV engine)
@@ -117,6 +122,7 @@ class AppApiRouter(
                 method == "POST" && path == "/api/catalog/pull-cloud" -> handlePullCloudCatalog()
                 method == "GET" && path == "/api/sync/status" -> handleGetSyncStatus()
                 method == "GET" && path == "/api/diag" -> handleGetDiag()
+                method == "GET" && path == "/api/check-update" -> handleCheckUpdate()
 
                 // 14. Factory Reset
                 method == "POST" && path == "/api/factory-reset" -> handleFactoryReset()
@@ -133,6 +139,8 @@ class AppApiRouter(
                 method == "POST" && path == "/api/profiles/update" -> handleUpdateProfile(bodyStr)
                 method == "POST" && path == "/api/profiles/delete" -> handleDeleteProfile(bodyStr)
                 method == "POST" && path == "/api/profiles/switch" -> handleSwitchProfile(bodyStr)
+                method == "GET" && path == "/api/kids/allowlist" -> handleGetKidsAllowlist()
+                method == "POST" && path == "/api/kids/allowlist" -> handleSetKidsAllowlist(bodyStr)
 
                 else -> """{"error":"Endpoint not found","path":"$path"}"""
             }
@@ -154,6 +162,20 @@ class AppApiRouter(
     // ---- Enrichments pack: one big download before "Ready" (see PackManager)
     val packManager: PackManager by lazy { PackManager(context, prefs) }
     private val packRunning = java.util.concurrent.atomic.AtomicBoolean(false)
+    private val validExtRegex = Regex("^[A-Za-z0-9]{1,8}$")
+    private val seriesPool = java.util.concurrent.Executors.newFixedThreadPool(2) { r -> Thread(r, "sv-series").apply { isDaemon = true } }
+    private val seriesRefreshInFlight = java.util.concurrent.ConcurrentHashMap.newKeySet<String>()
+
+    fun shutdown() {
+        seriesPool.shutdownNow()
+    }
+
+    private fun blockedReasonFor(flags: StreamVaultDatabase.ItemAccessFlags, activeProf: UserProfile): String? {
+        if (activeProf.isKids && !flags.isKidsAllowed) return "This title is not available in Kids mode."
+        if (flags.isAdult && (activeProf.isKids || !prefs.isAdultVaultUnlocked())) return "18+ Vault is locked."
+        if (flags.isExtra && (activeProf.isKids || !prefs.isExtrasUnlocked())) return "Extras Vault is locked."
+        return null
+    }
 
     private fun packStatusJson(): String {
         val st = packManager.currentStatus()
@@ -168,9 +190,16 @@ class AppApiRouter(
     private fun startPackDownload(): String {
         if (packRunning.compareAndSet(false, true)) {
             Thread({
+                PackSyncForegroundService.start(context, "Downloading catalogue pack...")
                 try {
-                    if (packManager.downloadAndInstall()) syncEngine.startBackgroundTmdbEnrichment()   // fills the catalog from the pack
-                } finally { packRunning.set(false) }
+                    if (packManager.downloadAndInstall()) {
+                        PackSyncForegroundService.update(context, "Applying catalogue enrichment...")
+                        syncEngine.startBackgroundTmdbEnrichment()
+                    }
+                } finally {
+                    packRunning.set(false)
+                    PackSyncForegroundService.stop(context)
+                }
             }, "pack-download").also { it.isDaemon = true }.start()
         }
         return packStatusJson()
@@ -215,6 +244,7 @@ class AppApiRouter(
         }
 
         return JSONObject().apply {
+            put("appVersion", com.streamvault.tv.BuildConfig.VERSION_NAME)
             put("credentials", credsObj)
             put("parentalControl", parentalObj)
             put("syncStatus", syncObj)
@@ -249,11 +279,11 @@ class AppApiRouter(
         }
         val out = HomeLists(
             q("row all-movies 60", SuperFilterState(minRating = 6.0, sortBy = SortOption.RELEASE_YEAR_DESC), 60),
-            q("row trending 10", SuperFilterState(minRating = 6.8, sortBy = SortOption.RATING_DESC), 10),
+            q("row trending 10", SuperFilterState(minRating = 6.8, sortBy = SortOption.RATING_DESC, minVotes = 100), 10),
             q("row hollywood 28", SuperFilterState(selectedLanguages = setOf("English", "Multi-Audio"), minRating = 6.0, sortBy = SortOption.RELEASE_YEAR_DESC), 28),
             q("row regional 28", SuperFilterState(selectedLanguages = setOf("Hindi", "Urdu", "Punjabi", "Tamil", "Telugu", "Multi-Audio"), sortBy = SortOption.RELEASE_YEAR_DESC), 28),
             q("row action 24", SuperFilterState(includedGenres = setOf("Action", "Thriller"), minRating = 6.5, sortBy = SortOption.RATING_DESC), 24),
-            q("row acclaimed 24", SuperFilterState(minRating = 8.0, sortBy = SortOption.RATING_DESC), 24)
+            q("row acclaimed 24", SuperFilterState(minRating = 8.0, sortBy = SortOption.RATING_DESC, minVotes = 100), 24)
         )
         homeCache = Triple(key, System.currentTimeMillis(), out)
         return out
@@ -345,6 +375,7 @@ class AppApiRouter(
         }
 
         val minRating = filterObj.optDouble("minRating", queryParams["minRating"]?.toDoubleOrNull() ?: 0.0)
+        val minVotes = filterObj.optInt("minVotes", queryParams["minVotes"]?.toIntOrNull() ?: 0)
         val limit = parsed.optInt("limit", filterObj.optInt("limit", 120)).coerceIn(1, 500)
         val offset = parsed.optInt("offset", filterObj.optInt("offset", 0)).coerceAtLeast(0)
 
@@ -388,7 +419,8 @@ class AppApiRouter(
             decade = decade,
             minRating = minRating,
             qualityFilter = quality,
-            sortBy = sortOption
+            sortBy = sortOption,
+            minVotes = minVotes
         )
 
         val activeProf = getActiveUserProfile()
@@ -430,7 +462,11 @@ class AppApiRouter(
         val activeProf = getActiveUserProfile()
         val obj = JSONObject(bodyStr.ifBlank { "{}" })
         val dedupKey = obj.optString("dedupKey", obj.optString("id", ""))
-        val inWatchlist = db.toggleWatchlist(dedupKey = dedupKey, profileId = activeProf.id)
+        val inWatchlist = if (obj.has("inWatchlist") && !obj.isNull("inWatchlist")) {
+            db.setWatchlistState(dedupKey = dedupKey, inWatchlist = obj.optBoolean("inWatchlist"), profileId = activeProf.id)
+        } else {
+            db.toggleWatchlist(dedupKey = dedupKey, profileId = activeProf.id)
+        }
         return JSONObject().apply {
             put("ok", true)
             put("inWatchlist", inWatchlist)
@@ -441,7 +477,11 @@ class AppApiRouter(
         val activeProf = getActiveUserProfile()
         val obj = JSONObject(bodyStr.ifBlank { "{}" })
         val dedupKey = obj.optString("dedupKey", obj.optString("id", ""))
-        val isWatched = db.toggleWatched(dedupKey = dedupKey, profileId = activeProf.id)
+        val isWatched = if (obj.has("isWatched") && !obj.isNull("isWatched")) {
+            db.setWatchedState(dedupKey = dedupKey, isWatched = obj.optBoolean("isWatched"), profileId = activeProf.id)
+        } else {
+            db.toggleWatched(dedupKey = dedupKey, profileId = activeProf.id)
+        }
         return JSONObject().apply {
             put("ok", true)
             put("isWatched", isWatched)
@@ -452,12 +492,29 @@ class AppApiRouter(
         val activeProf = getActiveUserProfile()
         val obj = JSONObject(bodyStr.ifBlank { "{}" })
         val dedupKey = obj.optString("dedupKey")
+        val episodeId = obj.optString("episodeId", "").trim()
         val positionMs = obj.optLong("positionMs", obj.optLong("position", 0L))
         val durationMs = obj.optLong("durationMs", obj.optLong("duration", 0L))
+        val explicitWatched = if (obj.has("isWatched") && !obj.isNull("isWatched")) obj.optBoolean("isWatched") else null
         if (dedupKey.isNotBlank()) {
-            val ok = db.savePlaybackProgress(dedupKey = dedupKey, positionMs = positionMs, durationMs = durationMs, profileId = activeProf.id)
+            val ok = db.savePlaybackProgress(
+                dedupKey = dedupKey,
+                positionMs = positionMs,
+                durationMs = durationMs,
+                profileId = activeProf.id,
+                explicitWatched = explicitWatched
+            )
             if (!ok) {
                 return """{"ok":false,"error":"Progress recording rejected for adult content"}"""
+            }
+            if (episodeId.isNotBlank()) {
+                db.saveEpisodeProgress(
+                    episodeId = episodeId,
+                    positionMs = positionMs,
+                    durationMs = durationMs,
+                    profileId = activeProf.id,
+                    explicitWatched = explicitWatched
+                )
             }
         }
         return """{"ok":true}"""
@@ -468,7 +525,7 @@ class AppApiRouter(
         val obj = JSONObject(bodyStr.ifBlank { "{}" })
         val dedupKey = obj.optString("dedupKey")
         val rating = obj.optDouble("rating", obj.optDouble("stars", 0.0))
-        if (dedupKey.isNotBlank() && rating > 0.0) {
+        if (dedupKey.isNotBlank() && rating >= 0.0) {
             db.setUserStarRating(dedupKey = dedupKey, starRating = rating, profileId = activeProf.id)
         }
         return """{"ok":true}"""
@@ -478,8 +535,14 @@ class AppApiRouter(
         val activeProf = getActiveUserProfile()
         val dedupKey = queryParams["dedupKey"] ?: queryParams["id"] ?: ""
         val item = db.getItemByDedupKey(dedupKey, profileId = activeProf.id) ?: return """{"ok":false,"error":"Item not found"}"""
-        // Kids profiles cannot open a title that is not child-rated, even through a saved link or watchlist entry
-        if (activeProf.isKids && !db.isKidsAllowed(dedupKey)) return """{"ok":false,"error":"This title is not available in Kids mode."}"""
+        val accessFlags = db.getItemAccessFlags(dedupKey)
+        if (accessFlags != null) {
+            blockedReasonFor(accessFlags, activeProf)?.let { reason ->
+                return JSONObject().apply { put("ok", false); put("error", reason) }.toString()
+            }
+        } else if (activeProf.isKids) {
+            return """{"ok":false,"error":"This title is not available in Kids mode."}"""
+        }
         // fast=1: the screen draws at once; "More Like This" comes from /api/related a moment later
         val mlt = if (queryParams["fast"] == "1") emptyList() else db.getMoreLikeThis(
             item,
@@ -489,28 +552,62 @@ class AppApiRouter(
             hideWatched = queryParams["hideWatched"] == "true",
             profileId = activeProf.id
         )
-        // A series is checked against the provider every time it is opened, so new seasons/episodes always show.
-        // Providers often list one season per entry (several entries merge into one card), so every listing's episodes are gathered.
+        // A series is checked against the provider on a dedicated thread pool with a 10 s limit, one refresh per series, and never while playing.
         val episodes = if (item.mediaType == MediaType.SERIES) {
             val ids = (listOf(item.primaryStreamId) + item.versions.map { it.streamId }).filter { it.isNotBlank() }.distinct().take(8)
             val all = mutableListOf<SeriesEpisode>()
-            for (id in ids) {
-                val saved = db.getSeriesEpisodes(id)
-                val asItem = item.copy(primaryStreamId = id)
-                if (saved.isEmpty()) {
-                    all.addAll(runCatching { kotlinx.coroutines.runBlocking { syncEngine.fetchSeriesEpisodesOnDemand(asItem) } }.getOrDefault(saved))
-                } else {
-                    all.addAll(saved)
-                    kotlin.concurrent.thread(isDaemon = true) {
-                        runCatching { kotlinx.coroutines.runBlocking { syncEngine.fetchSeriesEpisodesOnDemand(asItem) } }
+            for (id in ids) all.addAll(db.getSeriesEpisodes(id))
+            if (!prefs.isPlaybackActive.get() && ids.isNotEmpty()) {
+                fun fetchSeriesWithBudget(budgetMs: Long = 10_000L): List<SeriesEpisode> {
+                    val deadline = System.currentTimeMillis() + budgetMs
+                    val fetched = mutableListOf<SeriesEpisode>()
+                    for (id in ids) {
+                        if (prefs.isPlaybackActive.get() || System.currentTimeMillis() >= deadline) break
+                        val rem = (deadline - System.currentTimeMillis()).coerceAtLeast(1L)
+                        val asItem = item.copy(primaryStreamId = id)
+                        val list = runCatching {
+                            kotlinx.coroutines.runBlocking {
+                                kotlinx.coroutines.withTimeoutOrNull(rem) { syncEngine.fetchSeriesEpisodesOnDemand(asItem) }
+                            }
+                        }.getOrNull() ?: db.getSeriesEpisodes(id)
+                        fetched.addAll(list)
+                    }
+                    return fetched
+                }
+                if (all.isEmpty()) {
+                    if (seriesRefreshInFlight.add(item.dedupKey)) {
+                        val future = seriesPool.submit<List<SeriesEpisode>> {
+                            try { fetchSeriesWithBudget(10_000L) } finally { seriesRefreshInFlight.remove(item.dedupKey) }
+                        }
+                        val fetched = runCatching { future.get(10, java.util.concurrent.TimeUnit.SECONDS) }
+                            .onFailure { future.cancel(true) }
+                            .getOrNull()
+                        if (fetched != null) all.addAll(fetched)
+                    }
+                } else if (seriesRefreshInFlight.add(item.dedupKey)) {
+                    seriesPool.execute {
+                        try { fetchSeriesWithBudget(10_000L) } finally { seriesRefreshInFlight.remove(item.dedupKey) }
                     }
                 }
             }
             all.distinctBy { it.seasonNumber to it.episodeNumber }.sortedWith(compareBy({ it.seasonNumber }, { it.episodeNumber }))
         } else emptyList()
 
+        val epIds = episodes.map { it.episodeId }
+        val epProgMap = if (epIds.isNotEmpty()) db.getEpisodeProgressMap(epIds, activeProf.id) else emptyMap()
+        val epProgJson = JSONObject()
         val epArr = JSONArray()
         for (ep in episodes) {
+            val p = epProgMap[ep.episodeId]
+            val epResume = p?.resumePositionMs ?: ep.resumePositionMs
+            val epWatched = p?.isWatched ?: ep.isWatched
+            if (p != null) {
+                epProgJson.put(ep.episodeId, JSONObject().apply {
+                    put("resumePositionMs", epResume)
+                    put("isWatched", epWatched)
+                    put("updatedAt", p.updatedAt)
+                })
+            }
             epArr.put(JSONObject().apply {
                 put("id", ep.episodeId)
                 put("season", ep.seasonNumber)
@@ -520,12 +617,18 @@ class AppApiRouter(
                 put("containerExtension", ep.containerExtension)
                 put("durationSecs", ep.durationSecs)
                 put("runtimeMins", ep.durationSecs / 60)
+                put("resumePositionMs", epResume)
+                put("isWatched", epWatched)
             })
         }
+        val lastEpId = if (epIds.isNotEmpty()) db.getLastWatchedEpisodeId(epIds, activeProf.id) else null
 
         // The screen reads item.episodes and "related"; older callers read the top-level names, so both are sent
         val itemJson = mediaItemToJson(item)
         itemJson.put("episodes", epArr)
+        itemJson.put("episodeProgress", epProgJson)
+        if (!lastEpId.isNullOrBlank()) itemJson.put("lastEpisodeId", lastEpId)
+        itemJson.put("parentAllowedForKids", db.isParentAllowedForKids(item.dedupKey))
         val relatedArr = mediaListToJsonArray(mlt)
         return JSONObject().apply {
             put("ok", true)
@@ -537,10 +640,50 @@ class AppApiRouter(
     }
 
     // Paged "More Like This": offset/limit, best matches first; hasMore tells the screen whether another page exists
+    private fun handleGetKidsAllowlist(): String {
+        val activeProf = getActiveUserProfile()
+        if (activeProf.isKids) {
+            return """{"ok":false,"error":"Allowlist is managed outside Kids Mode"}"""
+        }
+        return JSONObject().apply {
+            put("ok", true)
+            put("keys", JSONArray(db.getKidsParentAllowlist().toList()))
+        }.toString()
+    }
+
+    private fun handleSetKidsAllowlist(bodyStr: String): String {
+        val activeProf = getActiveUserProfile()
+        if (activeProf.isKids) {
+            return """{"ok":false,"error":"Exit Kids Mode with Master PIN to change allowed titles"}"""
+        }
+        val obj = JSONObject(bodyStr.ifBlank { "{}" })
+        val dedupKey = obj.optString("dedupKey", "").trim()
+        val allowed = obj.optBoolean("allowed", true)
+        if (dedupKey.isBlank()) return """{"ok":false,"error":"dedupKey required"}"""
+        if (allowed) {
+            val saved = db.allowTitleForKids(dedupKey)
+            if (!saved) return """{"ok":false,"error":"Restricted titles cannot be allowed in Kids Mode"}"""
+        } else {
+            db.revokeTitleForKids(dedupKey)
+        }
+        return JSONObject().apply {
+            put("ok", true)
+            put("allowed", allowed)
+        }.toString()
+    }
+
     private fun handleGetRelated(queryParams: Map<String, String>): String {
         val activeProf = getActiveUserProfile()
         val dedupKey = queryParams["dedupKey"] ?: ""
         val item = db.getItemByDedupKey(dedupKey, profileId = activeProf.id) ?: return """{"ok":false,"error":"Item not found"}"""
+        val accessFlags = db.getItemAccessFlags(dedupKey)
+        if (accessFlags != null) {
+            blockedReasonFor(accessFlags, activeProf)?.let { reason ->
+                return JSONObject().apply { put("ok", false); put("error", reason); put("items", JSONArray()) }.toString()
+            }
+        } else if (activeProf.isKids) {
+            return """{"ok":false,"error":"This title is not available in Kids mode.","items":[]}"""
+        }
         val offset = (queryParams["offset"]?.toIntOrNull() ?: 0).coerceAtLeast(0)
         val limit = (queryParams["limit"]?.toIntOrNull() ?: 24).coerceIn(1, 60)
         val rows = db.getMoreLikeThis(
@@ -567,6 +710,16 @@ class AppApiRouter(
 
         val activeProf = getActiveUserProfile()
         val item = db.getItemByDedupKey(dedupKey, profileId = activeProf.id)
+        if (item != null) {
+            val accessFlags = db.getItemAccessFlags(dedupKey)
+            if (accessFlags != null) {
+                blockedReasonFor(accessFlags, activeProf)?.let { reason ->
+                    return JSONObject().apply { put("ok", false); put("error", reason); put("versions", JSONArray()) }.toString()
+                }
+            } else if (activeProf.isKids) {
+                return """{"ok":false,"error":"This title is not available in Kids mode.","versions":[]}"""
+            }
+        }
         if (item == null || item.versions.size <= 1) {
             val vArr = JSONArray()
             item?.versions?.forEach { v ->
@@ -589,27 +742,42 @@ class AppApiRouter(
         }
 
         val creds = prefs.loadCredentials()
-        val updatedVersions = mutableListOf<JSONObject>()
-
-        for (v in item.versions) {
-            var fileSizeBytes = 0L
-            var fileSizeStr = ""
-            var sizeMb = 0L
-
-            if (creds.serverUrl.isNotBlank() && creds.username.isNotBlank() && creds.password.isNotBlank()) {
-                val size = probeStreamSize(creds.serverUrl, creds.username, creds.password, v.streamId, v.containerExtension)
-                if (size > 0L) {
-                    fileSizeBytes = size
-                    fileSizeStr = formatBytes(size)
-                    sizeMb = size / (1024L * 1024L)
+        val cachedSizes = db.getCachedProbeSizes(item.dedupKey).toMutableMap()
+        val canProbe = !prefs.isPlaybackActive.get() && creds.serverUrl.isNotBlank() && (creds.isM3uUrl || (creds.username.isNotBlank() && creds.password.isNotBlank()))
+        val uncached = if (canProbe) item.versions.filter { (cachedSizes[it.streamId] ?: 0L) <= 0L } else emptyList()
+        if (uncached.isNotEmpty()) {
+            val pool = java.util.concurrent.Executors.newFixedThreadPool(minOf(3, uncached.size))
+            try {
+                val futures = uncached.map { v ->
+                    pool.submit(java.util.concurrent.Callable {
+                        if (prefs.isPlaybackActive.get()) return@Callable v.streamId to 0L
+                        val sz = if (creds.isM3uUrl && (v.streamId.startsWith("http://", true) || v.streamId.startsWith("https://", true))) {
+                            probeDirectUrlSize(v.streamId)
+                        } else {
+                            probeStreamSize(creds.serverUrl, creds.username, creds.password, v.streamId, v.containerExtension)
+                        }
+                        v.streamId to sz
+                    })
                 }
+                for (f in futures) {
+                    val (sid, sz) = runCatching { f.get(4500L, java.util.concurrent.TimeUnit.MILLISECONDS) }.getOrNull() ?: continue
+                    if (sz > 0L) cachedSizes[sid] = sz
+                }
+            } finally {
+                pool.shutdownNow()
             }
+        }
 
-            // Quality comes first (labels in the title, clean-print mark, size as a small extra).
-            // Language never outranks quality: a better print in another language wins, the player offers the audio tracks.
-            val isCam = rawTitleIsBadPrint(v.rawTitle)
-            val qualityScore = if (isCam) 1 else printScore(v.rawTitle, v.qualityTag, sizeMb)
-
+        val updatedVersions = mutableListOf<JSONObject>()
+        for (v in item.versions) {
+            val fileSizeBytes = cachedSizes[v.streamId] ?: 0L
+            val fileSizeStr = if (fileSizeBytes > 0L) formatBytes(fileSizeBytes) else ""
+            val isCam = PrintRanker.isCamOrTs(v.rawTitle, v.qualityTag) || rawTitleIsBadPrint(v.rawTitle)
+            val bitrateKbps = PrintRanker.bitrateKbps(fileSizeBytes, item.runtimeMins)
+            val qualityScore = if (isCam) 1 else PrintRanker.scoreVersion(v, fileSizeBytes, item.runtimeMins)
+            if (fileSizeBytes > 0L) {
+                db.saveProbeSize(item.dedupKey, v.streamId, fileSizeBytes, bitrateKbps, qualityScore)
+            }
             val obj = JSONObject().apply {
                 put("streamId", v.streamId)
                 put("rawTitle", v.rawTitle)
@@ -618,6 +786,7 @@ class AppApiRouter(
                 put("containerExtension", v.containerExtension)
                 put("fileSizeBytes", fileSizeBytes)
                 put("fileSizeStr", fileSizeStr)
+                put("bitrateKbps", bitrateKbps)
                 put("qualityScore", qualityScore)
                 put("isCam", isCam)
             }
@@ -637,6 +806,93 @@ class AppApiRouter(
         }.toString()
     }
 
+    private fun probeDirectUrlSize(urlStr: String): Long {
+        return try {
+            val conn = (java.net.URL(urlStr).openConnection() as java.net.HttpURLConnection).apply {
+                requestMethod = "GET"
+                setRequestProperty("Range", "bytes=0-10")
+                setRequestProperty("User-Agent", "IPTVSmartersPlayer/1.0")
+                connectTimeout = 3000
+                readTimeout = 3000
+                instanceFollowRedirects = true
+            }
+            try {
+                if (conn.responseCode in 200..299) {
+                    val cr = conn.getHeaderField("Content-Range") ?: ""
+                    val m = Regex("""/(\d+)$""").find(cr)
+                    m?.groupValues?.get(1)?.toLongOrNull() ?: conn.contentLengthLong.takeIf { it > 1000L } ?: 0L
+                } else 0L
+            } finally {
+                conn.disconnect()
+            }
+        } catch (_: Exception) { 0L }
+    }
+
+    private fun handleGetEpg(queryParams: Map<String, String>): String {
+        val streamId = queryParams["streamId"].orEmpty().trim()
+        val epgId = queryParams["epgChannelId"].orEmpty().trim()
+        if (streamId.isBlank() && epgId.isBlank()) {
+            return """{"ok":false,"error":"streamId or epgChannelId is required"}"""
+        }
+        val activeProf = getActiveUserProfile()
+        if (activeProf.isKids) return """{"ok":true,"listings":[]}"""
+        val out = JSONArray()
+        val creds = prefs.loadCredentials()
+        if (creds.isConfigured && !creds.isM3uUrl && !prefs.isPlaybackActive.get() && streamId.isNotBlank()) {
+            runCatching {
+                fun enc(s: String) = java.net.URLEncoder.encode(s, "UTF-8")
+                val u = "${creds.normalizedServerUrl}/player_api.php?username=${enc(creds.username)}&password=${enc(creds.password)}&action=get_short_epg&stream_id=${enc(streamId)}&limit=4"
+                val conn = (java.net.URL(u).openConnection() as java.net.HttpURLConnection).apply {
+                    requestMethod = "GET"; connectTimeout = 5000; readTimeout = 5000
+                }
+                val body = try {
+                    if (conn.responseCode in 200..299) conn.inputStream.bufferedReader().use { it.readText() } else ""
+                } finally { conn.disconnect() }
+                val listings = JSONObject(body.ifBlank { "{}" }).optJSONArray("epg_listings")
+                if (listings != null) {
+                    for (i in 0 until listings.length()) {
+                        val o = listings.getJSONObject(i)
+                        out.put(JSONObject().apply {
+                            put("title", o.optString("title"))
+                            put("start", o.optString("start"))
+                            put("stop", o.optString("end").ifBlank { o.optString("stop") })
+                            put("description", o.optString("description"))
+                        })
+                    }
+                }
+            }
+        }
+        return JSONObject().apply { put("ok", true); put("listings", out) }.toString()
+    }
+
+    private fun handleRefreshEpg(bodyStr: String): String {
+        val obj = runCatching { JSONObject(bodyStr.ifBlank { "{}" }) }.getOrDefault(JSONObject())
+        val xmltvUrl = obj.optString("xmltvUrl").trim().ifBlank {
+            val creds = prefs.loadCredentials()
+            if (creds.isConfigured && !creds.isM3uUrl) {
+                fun enc(s: String) = java.net.URLEncoder.encode(s, "UTF-8")
+                "${creds.normalizedServerUrl}/xmltv.php?username=${enc(creds.username)}&password=${enc(creds.password)}"
+            } else ""
+        }
+        if (xmltvUrl.isBlank()) return """{"ok":false,"error":"No XMLTV URL configured"}"""
+        val visibleIds = db.getVisibleLiveChannelEpgIds(200)
+        return try {
+            val conn = (java.net.URL(xmltvUrl).openConnection() as java.net.HttpURLConnection).apply {
+                requestMethod = "GET"; connectTimeout = 10000; readTimeout = 20000; instanceFollowRedirects = true
+            }
+            val updates = try {
+                if (conn.responseCode !in 200..299) return """{"ok":false,"error":"XMLTV HTTP ${conn.responseCode}"}"""
+                conn.inputStream.buffered(65536).use { ins ->
+                    M3uAndEpgImporter.parseXmltvNowNext(ins, visibleIds, System.currentTimeMillis(), 24, 5000)
+                }
+            } finally { conn.disconnect() }
+            val rows = db.updateLiveChannelEpg(updates)
+            JSONObject().apply { put("ok", true); put("channelsUpdated", rows); put("epgMatched", updates.size) }.toString()
+        } catch (e: Exception) {
+            JSONObject().apply { put("ok", false); put("error", e.localizedMessage ?: "EPG refresh failed") }.toString()
+        }
+    }
+
     private fun probeStreamSize(
         serverUrl: String,
         username: String,
@@ -649,7 +905,9 @@ class AppApiRouter(
             val safeBase = if (!base.startsWith("http://", ignoreCase = true) && !base.startsWith("https://", ignoreCase = true)) {
                 "http://$base"
             } else base
-            val safeExt = ext.ifBlank { "mp4" }
+            val rawExt = ext.trim().trimStart('.')
+            val safeExt = if (rawExt.isBlank()) "mp4" else rawExt
+            if (!validExtRegex.matches(safeExt)) return 0L
             val urlStr = "$safeBase/movie/${android.net.Uri.encode(username)}/${android.net.Uri.encode(pass)}/${android.net.Uri.encode(streamId)}.$safeExt"
             val url = java.net.URL(urlStr)
             val conn = (url.openConnection() as java.net.HttpURLConnection).apply {
@@ -779,8 +1037,18 @@ class AppApiRouter(
                 .forEach { tabsArr.put(JSONObject().put("id", it.first).put("label", it.second)) }
         }
 
+        val totalMatched = channels.size
+        val limitParam = queryParams["limit"]?.toIntOrNull()
+        val offsetParam = (queryParams["offset"]?.toIntOrNull() ?: 0).coerceAtLeast(0)
+        val pagedChannels = if (limitParam != null && limitParam > 0) {
+            channels.drop(offsetParam).take(limitParam)
+        } else {
+            channels
+        }
+        val hasMore = limitParam != null && limitParam > 0 && (offsetParam + pagedChannels.size) < totalMatched
+
         val chArr = JSONArray()
-        for (ch in channels) {
+        for (ch in pagedChannels) {
             chArr.put(JSONObject().apply {
                 put("streamId", ch.streamId)
                 put("name", ch.name)
@@ -788,6 +1056,8 @@ class AppApiRouter(
                 put("categoryName", ch.categoryName)
                 put("isFavorite", ch.isFavorite && group == "normal")
                 put("currentProgram", ch.currentProgramTitle)
+                put("currentProgramTime", ch.currentProgramTime)
+                put("nextProgram", ch.nextProgramTitle)
             })
         }
 
@@ -796,7 +1066,9 @@ class AppApiRouter(
             put("tabs", tabsArr)
             put("currentTab", tab)
             put("channels", chArr)
-            put("matchedCount", channels.size)
+            put("matchedCount", totalMatched)
+            put("totalMatched", totalMatched)
+            put("hasMore", hasMore)
         }.toString()
     }
 
@@ -904,9 +1176,7 @@ class AppApiRouter(
                     put("showExtras", prefs.isExtrasUnlocked())
                     put("hasCustomPin", prefs.hasCustomParentalPin())
                     put("hasPin", prefs.hasCustomParentalPin())
-                    put("isLockedOut", System.currentTimeMillis() < prefs.getPinLockoutUntil())
-                    put("pinHash", prefs.getPinHash() ?: "")
-                    put("pinSalt", if (prefs.hasCustomParentalPin()) prefs.getPinSalt() else "")
+                    put("isLockedOut", prefs.isPinLockedOut())
                 }.toString()
             }
             "lock" -> {
@@ -931,7 +1201,7 @@ class AppApiRouter(
                 if (!prefs.hasCustomParentalPin()) {
                     return """{"success":false,"requireSetPin":true,"error":"Master PIN must be set before accessing 18+ Vault"}"""
                 }
-                if (System.currentTimeMillis() < prefs.getPinLockoutUntil()) {
+                if (prefs.isPinLockedOut()) {
                     return """{"success":false,"isLockedOut":true,"error":"Too many failed attempts. Try again later."}"""
                 }
                 val ok = prefs.verifyParentalPin(pin)
@@ -945,7 +1215,7 @@ class AppApiRouter(
                         put("showExtras", prefs.isExtrasUnlocked())
                     }.toString()
                 } else {
-                    val lockedOut = System.currentTimeMillis() < prefs.getPinLockoutUntil()
+                    val lockedOut = prefs.isPinLockedOut()
                     val err = if (lockedOut) "Too many failed attempts. Locked for 60 seconds." else "Incorrect Master PIN"
                     JSONObject().apply {
                         put("success", false)
@@ -958,14 +1228,14 @@ class AppApiRouter(
                 if (!prefs.hasCustomParentalPin()) {
                     return """{"success":false,"requireSetPin":true,"error":"Master PIN must be set first"}"""
                 }
-                if (System.currentTimeMillis() < prefs.getPinLockoutUntil()) {
+                if (prefs.isPinLockedOut()) {
                     return """{"success":false,"isLockedOut":true,"error":"Too many failed attempts. Try again later."}"""
                 }
                 val ok = prefs.verifyParentalPin(pin)
                 if (ok) {
                     """{"success":true,"ok":true}"""
                 } else {
-                    val lockedOut = System.currentTimeMillis() < prefs.getPinLockoutUntil()
+                    val lockedOut = prefs.isPinLockedOut()
                     val err = if (lockedOut) "Too many failed attempts. Locked for 60 seconds." else "Incorrect Master PIN"
                     JSONObject().apply {
                         put("success", false)
@@ -981,9 +1251,8 @@ class AppApiRouter(
                     JSONObject().apply {
                         put("success", true)
                         put("message", "PIN updated")
-                        put("pinHash", prefs.getPinHash() ?: "")
-                        put("pinSalt", prefs.getPinSalt())
                         put("hasCustomPin", true)
+                        put("hasPin", true)
                     }.toString()
                 } else {
                     val err = if (prefs.hasCustomParentalPin()) "Current PIN incorrect or new PIN invalid" else "New PIN must be exactly 4 digits"
@@ -999,8 +1268,8 @@ class AppApiRouter(
                     JSONObject().apply {
                         put("success", true)
                         put("message", msg)
-                        put("pinHash", prefs.getPinHash() ?: "")
-                        put("pinSalt", prefs.getPinSalt())
+                        put("hasCustomPin", true)
+                        put("hasPin", true)
                     }.toString()
                 } else {
                     JSONObject().apply {
@@ -1010,12 +1279,24 @@ class AppApiRouter(
                 }
             }
             "restore" -> {
+                if (prefs.hasCustomParentalPin()) {
+                    return """{"success":false,"error":"PIN already configured"}"""
+                }
                 val pinHash = obj.optString("pinHash")
                 val pinSalt = obj.optString("pinSalt")
-                if (pinHash.isNotBlank()) {
-                    prefs.restorePinHash(pinHash, pinSalt)
+                val restored = if (pinHash.isNotBlank()) prefs.restorePinHash(pinHash, pinSalt) else false
+                if (restored) """{"success":true}""" else """{"success":false,"error":"Missing PIN hash"}"""
+            }
+            "sync_cloud" -> {
+                val pushed = pushPinToWorker(currentPin = obj.optString("currentPin", ""), accountPassword = password)
+                JSONObject().apply { put("success", pushed) }.toString()
+            }
+            "restore_from_cloud" -> {
+                if (prefs.hasCustomParentalPin()) {
+                    return """{"success":false,"error":"PIN already configured"}"""
                 }
-                """{"success":true}"""
+                val restored = pullPinFromWorker()
+                JSONObject().apply { put("success", restored) }.toString()
             }
             "signout" -> {
                 prefs.clearAuthSession()
@@ -1041,10 +1322,13 @@ class AppApiRouter(
             conn.readTimeout = 8000
             conn.doOutput = true
 
+            val salt = prefs.getPinSalt()
+            val newHash = PinCrypto.hashPinPbkdf2(newPin.trim(), salt)
             val payload = JSONObject().apply {
                 if (accountPassword.isNotBlank()) put("password", accountPassword)
                 if (code.isNotBlank()) put("code", code)
-                put("newPin", newPin)
+                put("newPinHash", newHash)
+                put("newPinSalt", salt)
             }
 
             conn.outputStream.use { it.write(payload.toString().toByteArray(Charsets.UTF_8)) }
@@ -1081,6 +1365,9 @@ class AppApiRouter(
                 put("theme", p.theme)
                 put("isPrimary", p.isPrimary)
                 put("updatedAt", p.updatedAt)
+                put("preferredAudioLang", prefs.getProfilePreferredAudioLang(p.id))
+                put("preferredSubLang", prefs.getProfilePreferredSubLang(p.id))
+                put("subtitlesDisabled", prefs.getProfileSubtitlesDisabled(p.id))
             })
         }
         return JSONObject().apply {
@@ -1093,6 +1380,7 @@ class AppApiRouter(
 
     private fun handleCreateProfile(bodyStr: String): String {
         val json = JSONObject(bodyStr.ifBlank { "{}" })
+        val requestedId = json.optString("id", json.optString("profileId", "")).trim().takeIf { it.isNotBlank() }
         val name = json.optString("name", json.optString("displayName", "")).trim()
         val avatarColor = json.optString("avatarColor", "#8B5CF6")
         val theme = json.optString("theme", "purple")
@@ -1102,7 +1390,7 @@ class AppApiRouter(
             return """{"ok":false,"error":"Profile name required"}"""
         }
 
-        val prof = db.createProfile(name, avatarColor, theme, isKids)
+        val prof = db.createProfile(name, avatarColor, theme, isKids, requestedId)
             ?: return """{"ok":false,"error":"Maximum 5 profiles allowed"}"""
 
         return JSONObject().apply {
@@ -1140,6 +1428,17 @@ class AppApiRouter(
             theme = if (theme.isNotBlank()) theme else existing.theme,
             isKids = targetIsKids
         )
+        if (ok) {
+            if (json.has("preferredAudioLang")) {
+                prefs.setProfilePreferredAudioLang(id, json.optString("preferredAudioLang", ""))
+            }
+            if (json.has("preferredSubLang")) {
+                prefs.setProfilePreferredSubLang(id, json.optString("preferredSubLang", ""))
+            }
+            if (json.has("subtitlesDisabled")) {
+                prefs.setProfileSubtitlesDisabled(id, json.optBoolean("subtitlesDisabled", false))
+            }
+        }
 
         return if (ok) {
             val updated = db.getProfileById(id) ?: existing
@@ -1162,6 +1461,15 @@ class AppApiRouter(
         if (prof.isPrimary) {
             return """{"ok":false,"error":"Primary profile cannot be deleted"}"""
         }
+        val active = getActiveUserProfile()
+        if (active.isKids && prof.id == active.id) {
+            if (!prefs.hasCustomParentalPin()) {
+                return """{"ok":false,"success":false,"requireSetPin":true,"error":"Master PIN must be set before deleting the active Kids profile"}"""
+            }
+            if (!prefs.verifyParentalPin(json.optString("pin", ""))) {
+                return """{"ok":false,"success":false,"requirePin":true,"error":"Master PIN required to delete the active Kids profile"}"""
+            }
+        }
 
         val ok = db.deleteProfile(id)
         if (ok) {
@@ -1179,6 +1487,15 @@ class AppApiRouter(
         val json = JSONObject(bodyStr.ifBlank { "{}" })
         val id = json.optString("id", json.optString("profileId", ""))
         val prof = db.getProfileById(id) ?: return """{"ok":false,"error":"Profile not found"}"""
+        val active = getActiveUserProfile()
+        if (active.isKids && prof.id != active.id && !prof.isKids) {
+            if (!prefs.hasCustomParentalPin()) {
+                return """{"ok":false,"success":false,"requireSetPin":true,"error":"Master PIN must be set before leaving Kids mode"}"""
+            }
+            if (!prefs.verifyParentalPin(json.optString("pin", ""))) {
+                return """{"ok":false,"success":false,"requirePin":true,"error":"Master PIN required to leave Kids mode"}"""
+            }
+        }
 
         prefs.setActiveProfileId(prof.id)
         // Phase B Rule: Re-lock 18+ Vault in memory on profile switch!
@@ -1192,14 +1509,147 @@ class AppApiRouter(
         }.toString()
     }
 
+    private fun pushPinToWorker(currentPin: String = "", accountPassword: String = ""): Boolean {
+        val token = prefs.getAuthToken()?.takeIf { it.isNotBlank() } ?: return false
+        val hash = prefs.getPinHash()?.takeIf { it.isNotBlank() } ?: return false
+        val salt = prefs.getPinSalt()
+        return runCatching {
+            val url = java.net.URL("${prefs.getCloudSyncBaseUrl()}/api/account/pin")
+            val conn = url.openConnection() as java.net.HttpURLConnection
+            conn.requestMethod = "POST"
+            conn.setRequestProperty("Content-Type", "application/json")
+            conn.setRequestProperty("Authorization", "Bearer $token")
+            conn.connectTimeout = 8000
+            conn.readTimeout = 8000
+            conn.doOutput = true
+            val payload = JSONObject().apply {
+                put("pinHash", hash)
+                put("pinSalt", salt)
+                if (currentPin.isNotBlank()) put("currentPin", currentPin)
+                if (accountPassword.isNotBlank()) put("password", accountPassword)
+            }
+            conn.outputStream.use { it.write(payload.toString().toByteArray(Charsets.UTF_8)) }
+            val code = conn.responseCode
+            conn.disconnect()
+            code in 200..299
+        }.getOrDefault(false)
+    }
+
+    private fun pullPinFromWorker(): Boolean {
+        if (prefs.hasCustomParentalPin()) return false
+        val token = prefs.getAuthToken()?.takeIf { it.isNotBlank() } ?: return false
+        return runCatching {
+            val url = java.net.URL("${prefs.getCloudSyncBaseUrl()}/api/account/pin-sync")
+            val conn = url.openConnection() as java.net.HttpURLConnection
+            conn.requestMethod = "GET"
+            conn.setRequestProperty("Authorization", "Bearer $token")
+            conn.connectTimeout = 8000
+            conn.readTimeout = 8000
+            val code = conn.responseCode
+            val body = if (code in 200..299) conn.inputStream.bufferedReader().use { it.readText() } else ""
+            conn.disconnect()
+            if (code !in 200..299 || body.isBlank()) return@runCatching false
+            val o = JSONObject(body)
+            val hash = o.optString("pinHash")
+            val salt = o.optString("pinSalt")
+            if (hash.isNotBlank()) prefs.restorePinHash(hash, salt) else false
+        }.getOrDefault(false)
+    }
+
+    private fun handleVerifyCredentials(bodyStr: String): String {
+        val obj = runCatching { JSONObject(bodyStr.ifBlank { "{}" }) }.getOrDefault(JSONObject())
+        var serverUrl = obj.optString("serverUrl").trim().removeSuffix("/")
+        val username = obj.optString("username").trim()
+        val password = obj.optString("password").trim()
+        val lowerUrl = serverUrl.lowercase(Locale.ROOT)
+        val looksM3u = lowerUrl.endsWith(".m3u") || lowerUrl.endsWith(".m3u8") || lowerUrl.contains("type=m3u")
+        if (serverUrl.isBlank() || (!looksM3u && (username.isBlank() || password.isBlank()))) {
+            return """{"ok":false,"error":"Server URL, username, and password are required"}"""
+        }
+        if (!serverUrl.startsWith("http://", ignoreCase = true) && !serverUrl.startsWith("https://", ignoreCase = true)) {
+            serverUrl = "http://$serverUrl"
+        }
+        val parsedUri = runCatching { java.net.URI(serverUrl) }.getOrNull()
+        val scheme = parsedUri?.scheme?.lowercase(Locale.ROOT) ?: ""
+        if ((scheme != "http" && scheme != "https") || parsedUri?.host.isNullOrBlank()) {
+            return """{"ok":false,"error":"Invalid IPTV Server URL"}"""
+        }
+        if (looksM3u) {
+            return try {
+                val conn = (java.net.URL(serverUrl).openConnection() as java.net.HttpURLConnection).apply {
+                    requestMethod = "GET"; connectTimeout = 8000; readTimeout = 8000; instanceFollowRedirects = true
+                }
+                val head = try {
+                    if (conn.responseCode !in 200..299) return JSONObject().apply { put("ok", false); put("error", "M3U server answered HTTP ${conn.responseCode}") }.toString()
+                    conn.inputStream.bufferedReader().use { r ->
+                        val buf = CharArray(512); val n = r.read(buf); if (n > 0) String(buf, 0, n) else ""
+                    }
+                } finally { conn.disconnect() }
+                if (!head.contains("#EXTM3U", ignoreCase = true) && !head.contains("#EXTINF", ignoreCase = true)) {
+                    """{"ok":false,"error":"The M3U address did not return a valid #EXTM3U playlist"}"""
+                } else """{"ok":true}"""
+            } catch (e: Exception) {
+                JSONObject().apply { put("ok", false); put("error", e.localizedMessage ?: "Could not open M3U playlist") }.toString()
+            }
+        }
+        return try {
+            fun enc(s: String) = java.net.URLEncoder.encode(s, "UTF-8")
+            val checkUrl = "$serverUrl/player_api.php?username=${enc(username)}&password=${enc(password)}"
+            val conn = (java.net.URL(checkUrl).openConnection() as java.net.HttpURLConnection).apply {
+                requestMethod = "GET"
+                setRequestProperty("User-Agent", "StreamVaultTV/1.0")
+                connectTimeout = 8000
+                readTimeout = 8000
+                instanceFollowRedirects = true
+            }
+            val code = conn.responseCode
+            val respBody = try {
+                (if (code in 200..299) conn.inputStream else conn.errorStream)?.bufferedReader()?.use { it.readText() } ?: ""
+            } finally {
+                conn.disconnect()
+            }
+            if (code !in 200..299) {
+                val msg = when (code) {
+                    401, 403, 512 -> "The IPTV server refused the login (HTTP $code). Check username and password"
+                    404 -> "The IPTV server address is wrong (HTTP 404). Check the Server URL"
+                    else -> "The IPTV server answered HTTP $code"
+                }
+                return JSONObject().apply { put("ok", false); put("error", msg) }.toString()
+            }
+            val respJson = runCatching { JSONObject(respBody) }.getOrNull()
+            val userInfo = respJson?.optJSONObject("user_info")
+            val authVal = userInfo?.opt("auth")?.toString()?.trim()?.lowercase(Locale.ROOT)
+            val statusVal = userInfo?.optString("status", "")?.trim() ?: ""
+            if (userInfo == null || (authVal != "1" && authVal != "true")) {
+                return """{"ok":false,"error":"The IPTV server did not accept this username and password"}"""
+            }
+            if (statusVal.equals("Expired", true) || statusVal.equals("Disabled", true) || statusVal.equals("Banned", true)) {
+                return JSONObject().apply { put("ok", false); put("error", "This IPTV account status is $statusVal") }.toString()
+            }
+            """{"ok":true}"""
+        } catch (_: java.net.UnknownHostException) {
+            """{"ok":false,"error":"Cannot find the IPTV server address. Check the Server URL"}"""
+        } catch (_: java.net.SocketTimeoutException) {
+            """{"ok":false,"error":"The IPTV server took too long to answer"}"""
+        } catch (e: Exception) {
+            JSONObject().apply {
+                put("ok", false)
+                put("error", e.localizedMessage ?: "Could not connect to the IPTV server")
+            }.toString()
+        }
+    }
+
     private fun handleSaveCredentials(bodyStr: String): String {
         val obj = JSONObject(bodyStr.ifBlank { "{}" })
         val serverUrl = obj.optString("serverUrl")
         val username = obj.optString("username")
         val password = obj.optString("password")
         val playlistName = obj.optString("playlistName", obj.optString("name", "My IPTV"))
+        val replaceExisting = obj.optBoolean("replaceExisting", false)
 
         val current = prefs.loadCredentials()
+        val switchingProvider = replaceExisting && current.isConfigured &&
+            (!current.serverUrl.equals(serverUrl.trim(), ignoreCase = true) || current.username != username.trim())
         val updated = current.copy(
             playlistName = playlistName.ifBlank { "My IPTV" },
             serverUrl = serverUrl.ifBlank { current.serverUrl },
@@ -1207,6 +1657,10 @@ class AppApiRouter(
             password = if (password.isNotBlank()) password else current.password
         )
         prefs.saveCredentials(updated)
+        if (switchingProvider) {
+            db.clearTitlesOnly()
+            prefs.lastFullSyncTimestamp = 0L
+        }
         syncEngine.triggerSync(isManual = true)
         return """{"ok":true}"""
     }
@@ -1225,15 +1679,43 @@ class AppApiRouter(
                 put("message", "Your IPTV login is not on this TV yet. Open Settings, then IPTV Playlists.")
             }.toString()
         }
+        val activeProf = getActiveUserProfile()
         val kind = when (obj.optString("kind")) { "series" -> "series"; "live" -> "live"; else -> "movie" }
-        if (kind == "live" && getActiveUserProfile().isKids) {
+        if (kind == "live" && activeProf.isKids) {
             return JSONObject().apply { put("ok", false); put("error", "kids"); put("message", "Live TV is not available in Kids mode.") }.toString()
         }
         val id = obj.optString("id").trim()
         if (id.isBlank()) {
             return JSONObject().apply { put("ok", false); put("error", "no_id"); put("message", "This title has no playable stream.") }.toString()
         }
-        val ext = if (kind == "live") "m3u8" else obj.optString("ext").ifBlank { "mp4" }.trim('.')
+        val rawExt = obj.optString("ext").trim().trimStart('.')
+        val ext = if (kind == "live") "m3u8" else if (rawExt.isBlank()) "mp4" else rawExt
+        if (!validExtRegex.matches(ext)) {
+            return JSONObject().apply { put("ok", false); put("error", "invalid_ext"); put("message", "Invalid stream file type.") }.toString()
+        }
+        if (kind == "live") {
+            val liveGroup = db.getLiveChannelGroup(id)
+            if (liveGroup == "adult" && !prefs.isAdultVaultUnlocked()) {
+                return JSONObject().apply { put("ok", false); put("error", "locked"); put("message", "18+ Vault is locked.") }.toString()
+            }
+            if (liveGroup == "extras" && !prefs.isExtrasUnlocked()) {
+                return JSONObject().apply { put("ok", false); put("error", "locked"); put("message", "Extras Vault is locked.") }.toString()
+            }
+        } else {
+            val dedupKey = obj.optString("dedupKey").trim()
+            val flags = (if (dedupKey.isNotBlank()) db.getItemAccessFlags(dedupKey) else null)
+                ?: db.getMediaAccessFlagsByStreamId(id)
+            if (flags != null) {
+                blockedReasonFor(flags, activeProf)?.let { reason ->
+                    return JSONObject().apply { put("ok", false); put("error", "locked"); put("message", reason) }.toString()
+                }
+            } else if (activeProf.isKids) {
+                return JSONObject().apply { put("ok", false); put("error", "kids"); put("message", "This title is not available in Kids mode.") }.toString()
+            }
+        }
+        if (id.startsWith("http://", ignoreCase = true) || id.startsWith("https://", ignoreCase = true)) {
+            return JSONObject().apply { put("ok", true); put("url", id) }.toString()
+        }
         fun enc(s: String) = java.net.URLEncoder.encode(s, "UTF-8").replace("+", "%20")
         val url = "${creds.normalizedServerUrl}/$kind/${enc(creds.username)}/${enc(creds.password)}/${enc(id)}.$ext"
         return JSONObject().apply { put("ok", true); put("url", url) }.toString()
@@ -1490,6 +1972,7 @@ class AppApiRouter(
             put("resumePositionMs", item.resumePositionMs)
             put("durationMs", item.durationMs)
             put("isAdult", item.isAdult)
+            put("isExtra", item.isExtra)
             put("certification", item.certification)
             put("ratingSource", item.ratingSource)
             put("userRating", item.userRating)
@@ -1515,6 +1998,73 @@ class AppApiRouter(
             arr.put(json)
         }
         return arr
+    }
+
+    internal fun isVersionNewer(latest: String, current: String): Boolean {
+        fun parts(v: String): List<Int> {
+            val core = v.trim().removePrefix("v").removePrefix("V").substringBefore("-")
+            if (core.isBlank()) return emptyList()
+            return core.split(".").map { it.filter(Char::isDigit).toIntOrNull() ?: 0 }
+        }
+        val a = parts(latest)
+        val b = parts(current)
+        if (a.isEmpty() || b.isEmpty()) return false
+        val len = maxOf(a.size, b.size)
+        for (i in 0 until len) {
+            val av = a.getOrElse(i) { 0 }
+            val bv = b.getOrElse(i) { 0 }
+            if (av != bv) return av > bv
+        }
+        return false
+    }
+
+    private fun handleCheckUpdate(): String {
+        val currentVersion = com.streamvault.tv.BuildConfig.VERSION_NAME
+        val defaultUrl = "https://github.com/waheedkhan10001/streamvault-tv/releases"
+        return try {
+            val conn = (java.net.URL("https://api.github.com/repos/waheedkhan10001/streamvault-tv/releases/latest").openConnection() as java.net.HttpURLConnection).apply {
+                requestMethod = "GET"
+                setRequestProperty("Accept", "application/vnd.github+json")
+                setRequestProperty("User-Agent", "StreamVaultTV/$currentVersion")
+                connectTimeout = 5000
+                readTimeout = 5000
+            }
+            val code = conn.responseCode
+            val body = try {
+                (if (code in 200..299) conn.inputStream else conn.errorStream)?.bufferedReader()?.use { it.readText() } ?: ""
+            } finally {
+                conn.disconnect()
+            }
+            if (code !in 200..299) {
+                return JSONObject().apply {
+                    put("ok", false)
+                    put("currentVersion", currentVersion)
+                    put("updateAvailable", false)
+                    put("releaseUrl", defaultUrl)
+                    put("error", if (code == 404) "No published releases found" else "GitHub returned HTTP $code")
+                }.toString()
+            }
+            val json = JSONObject(body)
+            val tag = json.optString("tag_name", "").trim()
+            val cleanLatest = tag.removePrefix("v").removePrefix("V")
+            val releaseUrl = json.optString("html_url", defaultUrl).ifBlank { defaultUrl }
+            val available = cleanLatest.isNotBlank() && isVersionNewer(cleanLatest, currentVersion)
+            JSONObject().apply {
+                put("ok", true)
+                put("currentVersion", currentVersion)
+                put("latestVersion", cleanLatest.ifBlank { currentVersion })
+                put("updateAvailable", available)
+                put("releaseUrl", releaseUrl)
+            }.toString()
+        } catch (e: Exception) {
+            JSONObject().apply {
+                put("ok", false)
+                put("currentVersion", currentVersion)
+                put("updateAvailable", false)
+                put("releaseUrl", defaultUrl)
+                put("error", e.message ?: "Offline")
+            }.toString()
+        }
     }
 
     private fun parseQueryParams(query: String): Map<String, String> {

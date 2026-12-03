@@ -86,8 +86,8 @@ class PackApplierTest {
         assertEquals(1000000, nemo.voteCount)
         assertEquals("A clownfish searches.", nemo.plot)
         assertEquals(listOf("Animation", "Family"), nemo.genres)
-        assertEquals("file:///api/pack/poster/0_500", nemo.posterUrl)
-        assertEquals("https://image.tmdb.org/t/p/w1280/b1.jpg", nemo.backdropUrl)
+        assertEquals("file:///api/pack/poster/v1/0_500", nemo.posterUrl)
+        assertEquals("https://image.tmdb.org/t/p/w780/b1.jpg", nemo.backdropUrl)
         assertEquals("T", all.getValue("show").ratingSource)
         assertTrue(all.getValue("unknown").isEnriched)
 
@@ -127,5 +127,23 @@ class PackApplierTest {
         val res = db.queryMedia(SuperFilterState(searchQuery = "war"), isKids = false, isAdultVaultUnlocked = false, isVaultTab = false).map { it.dedupKey }
         assertEquals(setOf("c", "d", "e"), res.toSet())
         assertEquals("e", res.last())
+    }
+
+    @Test
+    fun nameMatchingRequiresSameKind() {
+        // "The Show" (2010) in pack is type='tv', and "Finding Nemo" (2003) in pack is type='movie' with kids_ok=1.
+        // A MOVIE named "The Show" and a SERIES named "Finding Nemo" must NOT match the opposite kind.
+        db.upsertMediaBatch(
+            listOf(
+                item("movie_the_show", "The Show", 2010, type = MediaType.MOVIE),
+                item("series_finding_nemo", "Finding Nemo", 2003, type = MediaType.SERIES)
+            ),
+            markNewIfInserted = false
+        )
+        val r = PackApplier(db, packFile).applyAll()
+        assertEquals(0, r.applied)
+        assertEquals(2, r.unmatched)
+        val kids = db.queryMedia(SuperFilterState(), isKids = true, isAdultVaultUnlocked = false, isVaultTab = false)
+        assertTrue(kids.isEmpty())
     }
 }

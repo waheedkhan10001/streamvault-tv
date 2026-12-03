@@ -59,15 +59,31 @@ check('a title\'s details are stored once', dr.status === 200 && writesTo(/tmdb_
 // 2. Waiting for the phone link does not write
 const rc = await call('POST', '/api/auth/request-code', {}, null, '203.0.113.5');
 const code = rc.json.code;
+const deviceSecret = rc.json.deviceSecret;
+check('request-code returns 8-char code, deviceSecret, and no third-party qrUrl', /^SV-[23456789A-HJKLMNP-Z]{8}$/.test(code) && !!deviceSecret && !rc.json.qrUrl);
+const noSec = await call('GET', '/api/auth/poll-code?code=' + code, null, null, '203.0.113.5');
+check('poll-code without deviceSecret is rejected (403)', noSec.status === 403);
 log.length = 0;
 let allPending = true;
-for (let i = 0; i < 30; i++) { const p = await call('GET', '/api/auth/poll-code?code=' + code, null, null, '203.0.113.5'); if (p.json.status !== 'pending') allPending = false; }
+for (let i = 0; i < 30; i++) { const p = await call('GET', '/api/auth/poll-code?code=' + code + '&secret=' + encodeURIComponent(deviceSecret), null, null, '203.0.113.5'); if (p.json.status !== 'pending') allPending = false; }
 check('30 checks of a live code all answer "pending"', allPending);
 check('...and write nothing at all', log.filter(isWrite).length === 0, String(log.filter(isWrite).length));
 // guessing wrong codes is still limited (61st attempt in a minute is refused)
 let refused = false;
 for (let i = 0; i < 70; i++) { const p = await call('GET', '/api/auth/poll-code?code=SV-ZZZ' + (i % 9), null, null, '203.0.113.9'); if (p.status === 429) { refused = true; break; } }
 check('guessing codes is still stopped by the limiter', refused);
+
+// 2b. Unverified login gets no session, sync push newer-wins/5-profile cap, scheduled cleanup (#54, #56, #58)
+await call('POST', '/api/auth/signup', { email: 'unverified@example.com', password: 'Secret123!' });
+const unvLogin = await call('POST', '/api/auth/login', { email: 'unverified@example.com', password: 'Secret123!' });
+check('unverified account login gets 403 and no session token', unvLogin.status === 403 && !unvLogin.json.token);
+
+const pushNew = await call('POST', '/api/sync/push', { profileId: 'p_extra1', dataType: 'progress', items: [{ itemKey: 'k1', updatedAt: 2000, data: { pos: 200 } }] }, token);
+const pushStale = await call('POST', '/api/sync/push', { profileId: 'p_extra1', dataType: 'progress', items: [{ itemKey: 'k1', updatedAt: 1000, data: { pos: 100 } }] }, token);
+const pulled = await call('GET', '/api/sync/pull?profile_id=p_extra1', null, token);
+check('sync push enforces newer-wins guard', pushNew.status === 200 && pushStale.status === 200 && pulled.json.items[0].data.pos === 200);
+await worker.scheduled({}, env, {});
+check('scheduled cleanup cron executes without error', true);
 
 // 3. Catalogue: upload 450 titles, then page through them
 const items = Array.from({ length: 450 }, (_, i) => ({ dedupKey: 'movie:t' + i, mediaType: 'MOVIE', title: 'T' + i, cleanTitle: 'T' + i, year: 2000 + (i % 20), tmdbId: i + 1, overview: 'o', genres: ['Drama'], versions: [{ streamId: String(i) }] }));

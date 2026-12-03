@@ -162,4 +162,96 @@ class CatalogImportMergeTest {
         assertEquals(false, db.isKidsAllowed("none:2000"))
         assertEquals(false, db.isKidsAllowed("missing:0"))
     }
+
+    @Test
+    fun milestone4_stableKeys_mergeMigration_matcher_ranker_and_m3uEpg() {
+        // #29: Movie vs Series with same TMDB id get isolated keys + probe sizes persist in media_versions
+        val mKey = TitleParser.buildStableDedupKey(MediaType.MOVIE, "Dune", 2021, 438631)
+        val sKey = TitleParser.buildStableDedupKey(MediaType.SERIES, "Dune", 2021, 438631)
+        org.junit.Assert.assertNotEquals(mKey, sKey)
+        assertEquals("movie:tmdb:438631", mKey)
+        assertEquals("tv:tmdb:438631", sKey)
+
+        // #35: PrintRanker places CAM/TS last and ranks 4K BluRay/WEB-DL ahead of 720p
+        val cam = version("c1", "Dune (2021) HDCAM").copy(qualityTag = "CAM")
+        val web = version("w1", "Dune (2021) 1080p WEB-DL").copy(qualityTag = "1080p")
+        val uhd = version("u1", "Dune (2021) 4K BluRay HDR Atmos").copy(qualityTag = "4K")
+        val ranked = com.streamvault.tv.data.PrintRanker.sortVersions(listOf(cam, web, uhd), mapOf("u1" to 8_000_000_000L), 155)
+        assertEquals(listOf("u1", "w1", "c1"), ranked.map { it.streamId })
+
+        // #30: foldSameTmdbTitles preserves per-profile watchlist/resume/rating & resolves transitive aliases
+        val prof = db.getProfiles().first()
+        val winner = item("movie:winner", uhd).copy(tmdbId = 438631, cleanTitle = "Dune", year = 2021, isEnriched = true)
+        val dup = item("movie:dup", web).copy(tmdbId = 438631, cleanTitle = "DE: Dune", year = 2021, isEnriched = true)
+        db.upsertMediaBatch(listOf(winner, dup), markNewIfInserted = false, mergeVersions = true)
+        db.writableDatabase.execSQL("UPDATE media_items SET pack_applied = 1 WHERE dedup_key IN ('movie:winner','movie:dup')")
+        db.setWatchlistState("movie:dup", true, prof.id)
+        db.savePlaybackProgress("movie:dup", 120_000L, 600_000L, prof.id)
+        db.saveProbeSize("movie:winner", "u1", 8_000_000_000L, 6881, 600)
+        assertEquals(8_000_000_000L, db.getCachedProbeSizes("movie:winner")["u1"])
+        assertEquals(1, db.foldSameTmdbTitles())
+        assertEquals("movie:winner", db.resolveCanonicalKey("movie:dup"))
+        val merged = db.getItemByDedupKey("movie:dup", prof.id)!!
+        assertEquals("movie:winner", merged.dedupKey)
+        assertEquals(true, merged.inWatchlist)
+        assertEquals(120_000L, merged.resumePositionMs)
+
+        // #34 & #39: Scored TMDB matcher, Bayesian m=500 sort score, and vote-count rating source selection
+        val best = com.streamvault.tv.data.TmdbMatcher.pickBestCandidate(
+            "Dune", 2021,
+            listOf(
+                com.streamvault.tv.data.TmdbMatcher.MatchCandidate(99, "Dune", releaseDate = "1984-12-14", popularity = 20.0, voteCount = 1000),
+                com.streamvault.tv.data.TmdbMatcher.MatchCandidate(438631, "Dune", releaseDate = "2021-09-15", popularity = 90.0, voteCount = 9500)
+            )
+        )
+        assertNotNull(best)
+        assertEquals(438631, best!!.tmdbId)
+        assertEquals(com.streamvault.tv.data.TmdbMatcher.CONF_HIGH, best.confidence)
+        val highVotesScore = com.streamvault.tv.data.TmdbMatcher.bayesianSortScore(8.4, 10000, 6.4, 500)
+        val fewVotesScore = com.streamvault.tv.data.TmdbMatcher.bayesianSortScore(10.0, 10, 6.4, 500)
+        org.junit.Assert.assertTrue(highVotesScore > fewVotesScore)
+        val pref = com.streamvault.tv.data.TmdbMatcher.choosePreferredRating(7.8, 5000, 8.0, 200000)
+        assertEquals("I", pref.third)
+
+        // #40 & #41: M3U live/VOD/SxxExx import + XMLTV 24h visible-channel EPG update
+        val m3u = """
+            #EXTM3U
+            #EXTINF:-1 tvg-id="cnn.us" group-title="News",CNN International
+            http://example.com/live/cnn.m3u8
+            #EXTINF:-1 group-title="Movies",Inception (2010) 1080p
+            http://example.com/movie/inception.mp4
+            #EXTINF:-1 group-title="Series",Breaking Bad S01E02 Cat's in the Bag
+            http://example.com/series/bb_s01e02.mkv
+        """.trimIndent().byteInputStream()
+        val entries = mutableListOf<com.streamvault.tv.data.M3uAndEpgImporter.M3uEntry>()
+        com.streamvault.tv.data.M3uAndEpgImporter.parseM3uStream(m3u) { entries.add(it) }
+        assertEquals(3, entries.size)
+        assertEquals(false, entries[0].isVod)
+        assertEquals(true, entries[1].isVod && !entries[1].isSeries)
+        assertEquals(true, entries[2].isSeries && entries[2].seasonNumber == 1 && entries[2].episodeNumber == 2)
+
+        val nowMs = System.currentTimeMillis()
+        val fmt = java.text.SimpleDateFormat("yyyyMMddHHmmss Z", java.util.Locale.US).apply {
+            timeZone = java.util.TimeZone.getTimeZone("UTC")
+        }
+        val t1 = fmt.format(java.util.Date(nowMs - 300_000L))
+        val t2 = fmt.format(java.util.Date(nowMs + 1_800_000L))
+        val t3 = fmt.format(java.util.Date(nowMs + 3_600_000L))
+        val xmltv = """
+            <tv>
+              <programme channel="cnn.us" start="$t1" stop="$t2"><title>Live News</title></programme>
+              <programme channel="cnn.us" start="$t2" stop="$t3"><title>World Sport</title></programme>
+              <programme channel="hidden.ch" start="$t1" stop="$t2"><title>Ignored</title></programme>
+            </tv>
+        """.trimIndent().byteInputStream()
+        val epg = com.streamvault.tv.data.M3uAndEpgImporter.parseXmltvNowNext(xmltv, setOf("cnn.us"), nowMs, 24, 100)
+        assertEquals(1, epg.size)
+        assertEquals("Live News", epg["cnn.us"]?.first?.title)
+        assertEquals("World Sport", epg["cnn.us"]?.second?.title)
+        db.upsertLiveChannels(listOf(LiveChannel("ch1", "CNN", epgChannelId = "cnn.us")))
+        assertEquals(1, db.updateLiveChannelEpg(epg))
+        val ch = db.getLiveChannels().first { it.streamId == "ch1" }
+        assertEquals("Live News", ch.currentProgramTitle)
+        assertEquals("World Sport", ch.nextProgramTitle)
+    }
 }

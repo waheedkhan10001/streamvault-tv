@@ -50,7 +50,7 @@ async function run() {
         if (path === '/api/playlists') return JSON.stringify({ ok: true, playlists: [{ playlist_id: 'pl_1', name: 'Primary IPTV', server_url: 'http://iptv.example.com:8080', username: 'user1', password: 'pass1', is_enabled: 1, status: 'working' }] });
         if (path === '/api/profiles') return JSON.stringify({ ok: true, profiles, activeProfileId: 'prof_primary' });
         if (path === '/api/parental-pin') {
-          if (req.action === 'set_pin') return JSON.stringify({ success: true, pinHash: 'a'.repeat(64), pinSalt: 'salt-1234-abcd', hasCustomPin: true });
+          if (req.action === 'set_pin') return JSON.stringify({ success: true, hasCustomPin: true });
           if (req.action === 'reset_pin') return JSON.stringify({ success: true, message: 'PIN reset successfully' });
           return JSON.stringify({ success: true, ok: true });
         }
@@ -187,24 +187,25 @@ async function run() {
   await page.evaluate(() => closeResetPinModal());
   pass('Email-code request uses the session; code and password paths send the right bodies; bad input never leaves the TV.');
 
-  // ---------- U3: PIN sync helper ----------
-  console.log('[Test 3] PIN sync to cloud sends hash + salt, with proof only when changing...');
-  await page.evaluate(() => { window.__cloud.length = 0; });
+  // ---------- U3: PIN sync helper (native bridge, zero hash/salt in WebView #9) ----------
+  console.log('[Test 3] PIN sync delegates to native sync_cloud with proof only when changing...');
+  await page.evaluate(() => { window.__cloud.length = 0; window.__native.length = 0; });
   await page.evaluate(() => {
-    syncPinToCloud({ pinHash: 'c'.repeat(64), pinSalt: 'salt-aaaa-bbbb' });                       // first PIN
-    syncPinToCloud({ pinHash: 'd'.repeat(64), pinSalt: 'salt-cccc-dddd' }, { currentPin: '1111' }); // change
-    syncPinToCloud({ pinHash: 'e'.repeat(64) });                                                   // no salt -> must not send
+    syncPinToCloud({ success: true });
+    syncPinToCloud({ success: true }, { currentPin: '1111' });
+    syncPinToCloud({ success: false });
     syncPinToCloud(null);
   });
-  const sent = await page.evaluate(() => window.__cloud.filter(c => c.url.endsWith('/api/account/pin')).map(c => ({ auth: c.headers.Authorization, body: JSON.parse(c.body) })));
-  assert.equal(sent.length, 2, 'only calls that have both hash and salt are sent');
-  assert.deepEqual(sent[0].body, { pinHash: 'c'.repeat(64), pinSalt: 'salt-aaaa-bbbb' }, 'first PIN: no proof field');
-  assert.deepEqual(sent[1].body, { pinHash: 'd'.repeat(64), pinSalt: 'salt-cccc-dddd', currentPin: '1111' }, 'change: carries current PIN');
-  assert.equal(sent[0].auth, 'Bearer ' + TOKEN);
-  pass('Helper sends hash+salt; proof included only for a change; incomplete data is never sent.');
+  const nativeSyncs = await page.evaluate(() => window.__native.filter(n => n.path === '/api/parental-pin' && n.req.action === 'sync_cloud').map(n => n.req));
+  const leakedCloud = await page.evaluate(() => window.__cloud.filter(c => c.url.endsWith('/api/account/pin')).length);
+  assert.equal(leakedCloud, 0, 'WebView never calls /api/account/pin directly with raw hashes');
+  assert.equal(nativeSyncs.length, 2, 'only successful native results trigger sync_cloud');
+  assert.deepEqual(nativeSyncs[0], { action: 'sync_cloud' }, 'first PIN: no proof field');
+  assert.deepEqual(nativeSyncs[1], { action: 'sync_cloud', currentPin: '1111' }, 'change: carries current PIN');
+  pass('Helper delegates natively without exposing hash/salt to WebView JS.');
 
-  // ---------- U4: Settings "Change PIN" syncs with proof ----------
-  console.log('[Test 4] Changing the PIN (Profile > Parental Controls) syncs the new hash+salt with the old PIN as proof...');
+  // ---------- U4: Settings "Change PIN" delegates native sync_cloud with proof ----------
+  console.log('[Test 4] Changing the PIN delegates native sync_cloud with currentPin proof...');
   await page.evaluate(async () => { await window.navigateToTab('PROFILE'); });
   await page.waitForFunction(() => document.getElementById('setCurPin') !== null);
   await page.evaluate(() => {
@@ -216,21 +217,20 @@ async function run() {
   await page.evaluate(async () => { await changeParentalPin(); });
   const nativeSet = await page.evaluate(() => window.__native.find(n => n.path === '/api/parental-pin' && n.req.action === 'set_pin'));
   assert.deepEqual(nativeSet.req, { action: 'set_pin', pin: '1111', newPin: '2222' });
-  const cloudSet = await page.evaluate(() => { const c = window.__cloud.find(x => x.url.endsWith('/api/account/pin')); return c && JSON.parse(c.body); });
-  assert.deepEqual(cloudSet, { pinHash: 'a'.repeat(64), pinSalt: 'salt-1234-abcd', currentPin: '1111' });
-  assert.equal(JSON.stringify(cloudSet).includes('2222'), false, 'the NEW PIN itself is never sent to the cloud');
-  pass('Change-PIN pushes hash+salt with currentPin proof; the new PIN never leaves the TV.');
+  const nativeSyncCall = await page.evaluate(() => window.__native.find(n => n.path === '/api/parental-pin' && n.req.action === 'sync_cloud'));
+  assert.deepEqual(nativeSyncCall.req, { action: 'sync_cloud', currentPin: '1111' });
+  pass('Change-PIN delegates native sync_cloud with currentPin proof.');
 
-  // ---------- U5: sign-in on a new TV restores hash AND salt ----------
-  console.log('[Test 5] Signing in restores the PIN hash and its salt into the TV...');
+  // ---------- U5: sign-in on a new TV triggers native restore_from_cloud ----------
+  console.log('[Test 5] Signing in triggers native restore_from_cloud when hasPin=true...');
   await page.evaluate(() => { window.__native.length = 0; });
   await page.evaluate(async () => {
-    await handleSuccessfulAuth({ token: 'tok-' + 'x'.repeat(60), accountId: 'acc_2', email: 'o@streamvault.tv', pinHash: 'b'.repeat(64), pinSalt: 'salt-9999-wxyz' });
+    await handleSuccessfulAuth({ token: 'tok-' + 'x'.repeat(60), accountId: 'acc_2', email: 'o@streamvault.tv', hasPin: true });
   });
-  const restore = await page.evaluate(() => window.__native.find(n => n.path === '/api/parental-pin' && n.req.action === 'restore'));
-  assert.ok(restore, 'restore called on sign-in');
-  assert.deepEqual(restore.req, { action: 'restore', pinHash: 'b'.repeat(64), pinSalt: 'salt-9999-wxyz' }, 'salt travels with the hash');
-  pass('Sign-in restore carries the salt (previously the salt was lost, so a restored PIN could never match).');
+  const restore = await page.evaluate(() => window.__native.find(n => n.path === '/api/parental-pin' && n.req.action === 'restore_from_cloud'));
+  assert.ok(restore, 'restore_from_cloud called on sign-in when hasPin=true');
+  assert.deepEqual(restore.req, { action: 'restore_from_cloud' });
+  pass('Sign-in restores PIN natively via restore_from_cloud without leaking hash/salt to WebView.');
 
   // ---------- U8: official TMDB logo embedded ----------
   console.log('[Test 6] Official TMDB logo is embedded in the About card...');

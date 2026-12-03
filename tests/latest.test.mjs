@@ -118,6 +118,29 @@ async function run() {
   const kbar = await kp.evaluate(() => [...document.querySelectorAll('#latestPanelBar button')].map(b => b.innerText.trim()));
   check('Kids mode: Movies and Series only, no Live TV panel', kbar.join() === 'Movies (5),Series (3)', kbar.join());
   check('no JavaScript errors (Kids)', kp.errors.length === 0, kp.errors.join(' | '));
+  console.log('\nSwitching away from New tab before /api/latest finishes does not overwrite the new tab');
+  const sp = await newApp(browser);
+  await sp.evaluate(() => {
+    const orig = window.fetch;
+    window.fetch = function (input, init) {
+      if (typeof input === 'string' && input.startsWith('/api/latest')) {
+        return new Promise((resolve) => {
+          window.__resolveDelayedLatest = () => resolve(new Response(JSON.stringify({ ok: true, movies: [{ dedupKey: 'late1', id: 'late1', cleanTitle: 'STALE LATEST MOVIE', mediaType: 'MOVIE', year: 2025, rating: 7, posterUrl: '', backdropUrl: '', qualityBadges: ['HD'], language: 'English', genres: ['Drama'], plot: 'p', certification: 'PG', isAdult: false }], series: [], live: [] }), { status: 200, headers: { 'Content-Type': 'application/json' } }));
+        });
+      }
+      return orig.apply(this, arguments);
+    };
+  });
+  await sp.evaluate(() => { window.navigateToTab('LATEST'); });
+  await sleep(60);
+  await sp.evaluate(() => window.navigateToTab('MOVIES'));
+  await sleep(250);
+  await sp.evaluate(() => { if (window.__resolveDelayedLatest) window.__resolveDelayedLatest(); });
+  await sleep(250);
+  const stayedOnMovies = await sp.evaluate(() => currentTab === 'MOVIES' && !/STALE LATEST MOVIE|Latest added/.test(document.getElementById('mainViewport').innerText));
+  check('delayed /api/latest never overwrites MOVIES when navigating past New', stayedOnMovies);
+  await sp.close();
+
   console.log('\nEmpty catalog while downloading');
   const ep = await newApp(browser);
   await ep.evaluate(() => { window.__empty = true; window.__sync = { isSyncing: true, phase: 'Parsed 12,000 Movies (11,000 unique cards)...' }; });

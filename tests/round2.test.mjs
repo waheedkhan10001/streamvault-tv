@@ -80,6 +80,7 @@ async function call(env, method, route, { token, body, ip } = {}) {
 
 const clearLimits = (db) => db.sqlite.exec('DELETE FROM rate_limits');
 const nativeHash = (pin, salt) => crypto.createHash('sha256').update(`${pin}:${salt}`, 'utf8').digest('hex');
+const nativePbkdf2Hash = (pin, salt, iters = 100000) => `pbkdf2:v1:${iters}:${crypto.pbkdf2Sync(String(pin), String(salt), iters, 32, 'sha256').toString('hex')}`;
 
 // sign up + verify an account through the real routes; returns { token, accountId, email }
 async function makeAccount(env, db, email, password = 'AccountPass123!') {
@@ -116,14 +117,15 @@ async function run() {
               INSERT INTO accounts VALUES ('a1','keep@me.com','h',1,1,1);`);
     const dir = path.join(ROOT, 'cloud-sync/migrations');
     const files = fs.readdirSync(dir).filter(f => f.endsWith('.sql')).sort();
-    assert.equal(files.length, 4, 'four migration files');
+    assert.equal(files.length, 5, 'five migration files');
     for (const f of files) old.exec(fs.readFileSync(path.join(dir, f), 'utf8'));
     const oldCols = old.prepare('PRAGMA table_info(accounts)').all().map(c => c.name);
     assert.ok(oldCols.includes('pin_hash') && oldCols.includes('pin_salt'), 'migrated DB has both PIN columns');
     assert.ok(old.prepare("SELECT name FROM sqlite_master WHERE name='rate_limits'").get(), 'rate_limits created');
+    assert.ok(old.prepare("SELECT name FROM sqlite_master WHERE name='shared_enrichments'").get(), 'shared_enrichments created');
     assert.equal(old.prepare('SELECT email FROM accounts').get().email, 'keep@me.com', 'existing rows preserved');
     old.exec(fs.readFileSync(path.join(dir, files[0]), 'utf8')); // 0001 must be re-runnable
-    pass('schema.sql + 4 migrations verified on real SQLite (existing data kept, 0001 re-runnable).');
+    pass('schema.sql + 5 migrations verified on real SQLite (existing data kept, 0001 re-runnable).');
   }
 
   // ---- 2. TMDB key ------------------------------------------------------------
@@ -264,10 +266,10 @@ async function run() {
     const ok = await call(env, 'POST', '/api/account/reset-pin', { token: acct.token, body: { code: req2.json.devCode, newPin: '4321' } });
     assert.equal(ok.status, 200, JSON.stringify(ok.json));
 
-    // stored in the SAME format the TV app uses (SHA-256 of "pin:salt") and single use
+    // stored as PBKDF2-HMAC-SHA256 ("pbkdf2:v1:100000:<hex>") matching native PinCrypto and single use
     const row = db.sqlite.prepare('SELECT pin_hash, pin_salt FROM accounts WHERE account_id = ?').get(acct.accountId);
     assert.ok(row.pin_salt, 'salt stored');
-    assert.equal(row.pin_hash, nativeHash('4321', row.pin_salt), 'hash matches the native scheme');
+    assert.equal(row.pin_hash, nativePbkdf2Hash('4321', row.pin_salt), 'hash matches the native PBKDF2 scheme');
     clearLimits(db);
     const again = await call(env, 'POST', '/api/account/reset-pin', { token: acct.token, body: { code: req2.json.devCode, newPin: '9999' } });
     assert.equal(again.status, 401, 'a used code cannot be reused');
@@ -391,32 +393,39 @@ async function run() {
     pass('PIN overwrite needs current PIN or account password; wrong proofs counted and locked; per-IP limit applies.');
   }
 
-  // ---- 8. second TV: hash + salt come back and verify -------------------------
-  console.log('[Test 8] Second TV: login returns pinHash + pinSalt and the PIN verifies there...');
+  // ---- 8. second TV: hash + salt never sent on login; native /api/account/pin-sync only ----
+  console.log('[Test 8] Second TV: login omits pinHash/pinSalt (#9), /api/account/pin-sync restores them natively...');
   {
     const { db, env } = newEnv();
     const a = await makeAccount(env, db, 'tv2@test.com');
     const salt = crypto.randomUUID();
-    const hash = nativeHash('7531', salt);
+    const hash = nativePbkdf2Hash('7531', salt);
     await call(env, 'POST', '/api/account/pin', { token: a.token, body: { pinHash: hash, pinSalt: salt } });
     clearLimits(db);
 
     const login = await call(env, 'POST', '/api/auth/login', { body: { email: a.email, password: a.password } });
     assert.equal(login.status, 200);
-    assert.equal(login.json.pinHash, hash);
-    assert.equal(login.json.pinSalt, salt, 'salt must travel with the hash');
-    // what the second TV does (SHA-256 of pin:salt) must equal the restored hash
-    assert.equal(nativeHash('7531', login.json.pinSalt), login.json.pinHash, 'correct PIN verifies on the second TV');
-    assert.notEqual(nativeHash('7532', login.json.pinSalt), login.json.pinHash, 'wrong PIN does not');
+    assert.equal(login.json.hasPin, true);
+    assert.equal(login.json.pinHash, undefined, 'login omits pinHash (#9)');
+    assert.equal(login.json.pinSalt, undefined, 'login omits pinSalt (#9)');
+
+    const unauthSync = await call(env, 'GET', '/api/account/pin-sync');
+    assert.equal(unauthSync.status, 401);
+    const pinSync = await call(env, 'GET', '/api/account/pin-sync', { token: login.json.token });
+    assert.equal(pinSync.status, 200);
+    assert.equal(pinSync.json.pinHash, hash);
+    assert.equal(pinSync.json.pinSalt, salt, 'salt travels with the hash via native pin-sync');
+    assert.equal(nativePbkdf2Hash('7531', pinSync.json.pinSalt), pinSync.json.pinHash, 'correct PIN verifies on the second TV');
+    assert.notEqual(nativePbkdf2Hash('7532', pinSync.json.pinSalt), pinSync.json.pinHash, 'wrong PIN does not');
 
     // /api/auth/me never leaks the hash to a bare session
     const me = await call(env, 'GET', '/api/auth/me', { token: login.json.token });
     assert.equal(JSON.stringify(me.json).includes(hash), false, '/api/auth/me must not expose the PIN hash');
-    pass('Login restores hash + salt; PIN verifies on a second device; /api/auth/me does not leak it.');
+    pass('Login omits hash/salt; native /api/account/pin-sync restores PBKDF2 hash + salt securely.');
   }
 
-  // ---- 9. fail-closed vs fail-open when the limiter table is missing ----------
-  console.log('[Test 9] If rate_limits is missing: PIN routes fail CLOSED (503), login stays open...');
+  // ---- 9. fail-closed on ALL rate-limited routes when limiter table is missing (#57) ----
+  console.log('[Test 9] If rate_limits is missing: PIN routes fail CLOSED (503) and auth routes fail CLOSED (429)...');
   {
     const { db, env } = newEnv();
     const a = await makeAccount(env, db, 'broken@test.com');
@@ -428,8 +437,8 @@ async function run() {
     const s3 = await call(env, 'POST', '/api/account/request-pin-reset', { token: a.token, body: {} });
     assert.equal(s3.status, 503);
     const login = await call(env, 'POST', '/api/auth/login', { body: { email: a.email, password: a.password } });
-    assert.equal(login.status, 200, 'existing fail-open behaviour for login is unchanged');
-    pass('Missing migration is caught loudly on PIN routes (503) instead of silently disabling protection.');
+    assert.equal(login.status, 429, 'login fails CLOSED when rate_limits is unavailable (#57)');
+    pass('Missing limiter table fails CLOSED across PIN (503) and auth (429) routes.');
   }
 
   // ---- 10. verification codes are still 6 digits and verify flow intact -------

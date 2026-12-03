@@ -16,6 +16,3 @@
 -keep class androidx.media3.** { *; }
 -dontwarn androidx.media3.**
 
-# ZXing Core
--keep class com.google.zxing.** { *; }
--dontwarn com.google.zxing.**

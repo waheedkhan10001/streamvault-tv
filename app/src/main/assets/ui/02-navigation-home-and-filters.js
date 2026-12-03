@@ -139,18 +139,18 @@ async function navigateToTab(tabId, customFilter = null, focusFirstCard = false)
     }
     openVaultPanel(vp, 'EXTRAS', focusFirstCard);
   } else if (tabId === 'LATEST') {
-    await loadLatest(vp, focusFirstCard);
+    await loadLatest(vp, focusFirstCard, myNavSeq);
   } else if (tabId === 'LIVE_TV') {
     if (currentActiveProfile && currentActiveProfile.isKids) {
       showToast('Live TV is not available in Kids Mode');
       navigateToTab('HOME');
       return;
     }
-    await loadLiveTv(vp);
+    await loadLiveTv(vp, myNavSeq);
   } else if (tabId === 'WATCHLIST') {
-    await loadWatchlist(vp);
+    await loadWatchlist(vp, myNavSeq);
   } else if (tabId === 'PROFILE') {
-    await loadProfile(vp);
+    await loadProfile(vp, myNavSeq);
   } else if (tabId === 'SETTINGS') {
     loadSettings(vp);
     const paintEnrich = () => updateEnrichStatusRow((appStatus && appStatus.syncStatus) || {});
@@ -176,6 +176,8 @@ async function catalogNoticeHtml() {
 }
 
 async function loadHome(vp, navSeq) {
+  vp = vp || document.getElementById('mainViewport');
+  if (!vp) return;
   try {
     const res = await fetch('/api/home');
     const data = await res.json();
@@ -217,8 +219,8 @@ async function loadHome(vp, navSeq) {
           </div>
           <div class="hero-plot">${escapeHtml(hero.plot || 'No synopsis available.')}</div>
           <div class="hero-actions">
-            <button tabindex="0" class="btn btn-primary tv-focusable" onclick="playHeroMovie('${hero.dedupKey}')">Play Movie</button>
-            <button tabindex="0" class="btn tv-focusable" onclick="openDetailModal('${hero.dedupKey}')">More Info</button>
+            <button tabindex="0" class="btn btn-primary tv-focusable" onclick="playHeroMovie(${jsArg(hero.dedupKey)})">Play Movie</button>
+            <button tabindex="0" class="btn tv-focusable" onclick="openDetailModal(${jsArg(hero.dedupKey)})">More Info</button>
           </div>
         </div>
       </div>
@@ -232,11 +234,11 @@ async function loadHome(vp, navSeq) {
           <div class="row-title">${escapeHtml(row.title)}</div>
         </div>
         <div class="row-strip-wrapper">
-          <button class="chevron-btn chevron-left" onclick="scrollRow('rowStrip_${rIdx}', -700)">‹</button>
+          <button class="chevron-btn chevron-left" onclick="scrollRow(${jsArg('rowStrip_' + rIdx)}, -700)">‹</button>
           <div class="poster-strip" id="rowStrip_${rIdx}">
             ${(row.items || []).map((m) => renderPosterCard(m)).join('')}
           </div>
-          <button class="chevron-btn chevron-right" onclick="scrollRow('rowStrip_${rIdx}', 700)">›</button>
+          <button class="chevron-btn chevron-right" onclick="scrollRow(${jsArg('rowStrip_' + rIdx)}, 700)">›</button>
         </div>
       </div>
     `;
@@ -277,7 +279,7 @@ function renderPosterCard(m) {
   const progressPct = hasProgress ? Math.min(100, Math.max(5, Math.round((m.resumePositionMs / m.durationMs) * 100))) : 0;
 
   return `
-    <div tabindex="0" class="poster-card tv-focusable ${isSeries ? 'is-series' : ''}" onfocus="playNavSound()" onclick="openDetailModal('${m.dedupKey}')">
+    <div tabindex="0" class="poster-card tv-focusable ${isSeries ? 'is-series' : ''}" onfocus="playNavSound()" onclick="openDetailModal(${jsArg(m.dedupKey)})">
       <div class="poster-img-wrap">
         ${m.posterUrl
           ? `<img src="${m.posterUrl}" loading="lazy" decoding="async" onerror="this.style.display='none';this.nextElementSibling.style.display='flex';" />
@@ -355,7 +357,7 @@ function loadSuperFilter(vp, titleOverride = 'Search') {
             <div class="filter-floating-dropdown" id="dropAdultCat">
               <div tabindex="0" class="dropdown-option tv-focusable ${!filterState.categoryFilter ? 'selected' : ''}" onclick="selectFilterAdultCategory('')" onfocus="playNavSound()">All Studios / Categories</div>
               ${ADULT_CATEGORIES.map((c) => `
-                <div tabindex="0" class="dropdown-option tv-focusable ${filterState.categoryFilter === c ? 'selected' : ''}" onclick="selectFilterAdultCategory('${c}')" onfocus="playNavSound()">
+                <div tabindex="0" class="dropdown-option tv-focusable ${filterState.categoryFilter === c ? 'selected' : ''}" onclick="selectFilterAdultCategory(${jsArg(c)})" onfocus="playNavSound()">
                   <span>${c}</span>
                   ${filterState.categoryFilter === c ? '<span>✓</span>' : ''}
                 </div>
@@ -372,9 +374,9 @@ function loadSuperFilter(vp, titleOverride = 'Search') {
             <div class="filter-floating-dropdown" id="dropAdultYear">
               <div tabindex="0" class="dropdown-option tv-focusable ${!filterState.yearFilter && !filterState.decade ? 'selected' : ''}" onclick="selectFilterYear(null)" onfocus="playNavSound()">All Years</div>
               ${[2026, 2025, 2024, 2023, 2022, 2021, 2020].map((y) => `
-                <div tabindex="0" class="dropdown-option tv-focusable ${filterState.yearFilter === y ? 'selected' : ''}" onclick="selectFilterYear(${y})" onfocus="playNavSound()">${y}</div>
+                <div tabindex="0" class="dropdown-option tv-focusable ${filterState.yearFilter === y ? 'selected' : ''}" onclick="selectFilterYear(${Number(y) || 0})" onfocus="playNavSound()">${y}</div>
               `).join('')}
-              <div tabindex="0" class="dropdown-option tv-focusable ${filterState.decade === 2010 ? 'selected' : ''}" onclick="selectFilterYear(2010)" onfocus="playNavSound()">2010s</div>
+              <div tabindex="0" class="dropdown-option tv-focusable ${filterState.decade === 2010 ? 'selected' : ''}" onclick="selectFilterDecade(2010)" onfocus="playNavSound()">2010s</div>
             </div>
           </div>
 
@@ -422,7 +424,7 @@ function loadSuperFilter(vp, titleOverride = 'Search') {
             <div class="filter-floating-dropdown" id="dropGenre">
               <div tabindex="0" class="dropdown-option tv-focusable ${filterState.includedGenres.length === 0 ? 'selected' : ''}" onclick="selectFilterGenre('')" onfocus="playNavSound()">All Genres</div>
               ${ALL_GENRES.map((g) => `
-                <div tabindex="0" class="dropdown-option tv-focusable ${filterState.includedGenres.includes(g) ? 'selected' : ''}" onclick="selectFilterGenre('${g}')" onfocus="playNavSound()">
+                <div tabindex="0" class="dropdown-option tv-focusable ${filterState.includedGenres.includes(g) ? 'selected' : ''}" onclick="selectFilterGenre(${jsArg(g)})" onfocus="playNavSound()">
                   <span>${g}</span>
                   ${filterState.includedGenres.includes(g) ? '<span>✓</span>' : ''}
                 </div>
@@ -454,7 +456,7 @@ function loadSuperFilter(vp, titleOverride = 'Search') {
             <div class="filter-floating-dropdown" id="dropLang">
               <div tabindex="0" class="dropdown-option tv-focusable ${filterState.selectedLanguages.length === 0 ? 'selected' : ''}" onclick="selectFilterLang('')" onfocus="playNavSound()">All Languages</div>
               ${ALL_LANGS.map((l) => `
-                <div tabindex="0" class="dropdown-option tv-focusable ${filterState.selectedLanguages.includes(l) ? 'selected' : ''}" onclick="selectFilterLang('${l}')" onfocus="playNavSound()">
+                <div tabindex="0" class="dropdown-option tv-focusable ${filterState.selectedLanguages.includes(l) ? 'selected' : ''}" onclick="selectFilterLang(${jsArg(l)})" onfocus="playNavSound()">
                   <span>${l}</span>
                   ${filterState.selectedLanguages.includes(l) ? '<span>✓</span>' : ''}
                 </div>
@@ -585,10 +587,12 @@ function selectFilterGenre(g) {
 }
 
 function selectFilterDecade(d) {
+  filterState.yearFilter = null;
   filterState.decade = d;
   closeAllDropdowns();
-  loadSuperFilter(document.getElementById('mainViewport'));
-  focusFilterPill('dropYear');
+  const title = currentTab === 'VAULT_18' ? '18+ Vault' : currentTab === 'EXTRAS' ? 'Extras' : currentTab === 'SERIES' ? 'Series' : currentTab === 'MOVIES' ? 'Movies' : 'Search';
+  loadSuperFilter(document.getElementById('mainViewport'), title);
+  focusFilterPill(currentTab === 'VAULT_18' ? 'dropAdultYear' : 'dropYear');
 }
 
 function selectFilterLang(l) {
@@ -715,12 +719,36 @@ const MAX_WINDOW_CARDS = 300;
 const BATCH_SIZE = 120;
 
 function getGridColumns(grid) {
+  if (!grid) return 5;
+  const cards = grid.querySelectorAll('.poster-card');
+  if (cards.length > 1) {
+    const firstTop = cards[0].offsetTop;
+    let count = 0;
+    for (let i = 0; i < cards.length && i < 12; i++) {
+      if (Math.abs(cards[i].offsetTop - firstTop) <= 4) count++;
+      else break;
+    }
+    if (count >= 1) return count;
+  }
   return 5;
 }
 
 function getGridRowHeight(grid) {
-  const firstCard = grid.querySelector('.poster-card');
+  const cards = grid ? grid.querySelectorAll('.poster-card') : [];
+  if (cards && cards.length > 1) {
+    const cols = getGridColumns(grid);
+    if (cards[cols]) {
+      const pitch = cards[cols].offsetTop - cards[0].offsetTop;
+      if (pitch > 0) return pitch;
+    }
+  }
+  const firstCard = cards && cards[0];
   return firstCard ? (firstCard.offsetHeight + 16) : 310;
+}
+
+function getTopSpacerHeight(grid) {
+  const spacer = document.getElementById('gridTopSpacer');
+  return spacer ? (parseFloat(spacer.style.height) || spacer.offsetHeight || 0) : 0;
 }
 
 function updateTopSpacer(grid) {
@@ -745,11 +773,13 @@ function updateTopSpacer(grid) {
 
 function restorePreviousGridWindow() {
   const grid = document.getElementById('filterResultsGrid');
-  if (!grid || windowStartIdx <= 0) return false;
-  const restoreCount = Math.min(BATCH_SIZE, windowStartIdx);
+  if (!grid || windowStartIdx <= 0) return 0;
+  const cols = getGridColumns(grid);
+  const alignedBatch = Math.max(cols, Math.floor(BATCH_SIZE / cols) * cols);
+  const restoreCount = Math.min(alignedBatch, windowStartIdx);
   const newStart = windowStartIdx - restoreCount;
   const prevItems = cachedFilterItems.slice(newStart, windowStartIdx);
-  if (prevItems.length === 0) return false;
+  if (prevItems.length === 0) return 0;
 
   windowStartIdx = newStart;
   updateTopSpacer(grid);
@@ -766,10 +796,11 @@ function restorePreviousGridWindow() {
     }
   }
 
-  // Prune from bottom to keep DOM strictly within MAX_WINDOW_CARDS
+  // Prune from bottom on row boundaries to keep DOM within MAX_WINDOW_CARDS
   const allCards = Array.from(grid.querySelectorAll('.poster-card'));
-  if (allCards.length > MAX_WINDOW_CARDS) {
-    const pruneFromBottom = allCards.slice(MAX_WINDOW_CARDS);
+  const maxAligned = Math.max(cols, Math.floor(MAX_WINDOW_CARDS / cols) * cols);
+  if (allCards.length > maxAligned) {
+    const pruneFromBottom = allCards.slice(maxAligned);
     pruneFromBottom.forEach(c => c.remove());
   }
 
@@ -778,7 +809,7 @@ function restorePreviousGridWindow() {
   if (countLbl) {
     countLbl.innerText = `Showing ${windowStartIdx + 1} - ${windowStartIdx + curCount} of ${currentTotalFilterMatched.toLocaleString()} titles`;
   }
-  return true;
+  return prevItems.length;
 }
 
 async function executeFilterQuery(append = false) {
@@ -831,10 +862,12 @@ async function executeFilterQuery(append = false) {
           grid.appendChild(tempDiv.firstChild);
         }
 
-        // Sliding Window Guard: Prune from top if DOM exceeds MAX_WINDOW_CARDS
+        // Sliding Window Guard: Prune full rows from top if DOM exceeds MAX_WINDOW_CARDS
         const allCards = Array.from(grid.querySelectorAll('.poster-card'));
         if (allCards.length > MAX_WINDOW_CARDS) {
-          const pruneCount = BATCH_SIZE;
+          const cols = getGridColumns(grid);
+          const alignedBatch = Math.max(cols, Math.floor(BATCH_SIZE / cols) * cols);
+          const pruneCount = Math.min(alignedBatch, allCards.length - cols);
           for (let i = 0; i < pruneCount; i++) {
             if (allCards[i]) allCards[i].remove();
           }
@@ -894,14 +927,21 @@ async function executeFilterQuery(append = false) {
     }
     grid.innerHTML = items.map((m) => renderPosterCard(m)).join('');
 
-    // Attach scroll listener for smooth infinite scrolling and window re-hydration
+    // Attach scroll listener for smooth infinite scrolling and gapless upward window restoration
+    let lastGridScrollTop = 0;
     grid.onscroll = () => {
-      if (grid.scrollTop + grid.clientHeight >= grid.scrollHeight - 600) {
+      const curTop = grid.scrollTop || 0;
+      const scrollingUp = curTop < lastGridScrollTop;
+      lastGridScrollTop = curTop;
+      if (curTop + grid.clientHeight >= grid.scrollHeight - 600) {
         if (hasMoreFilterResults && !isLoadingMoreFilter) {
           executeFilterQuery(true);
         }
-      } else if (grid.scrollTop <= 200 && windowStartIdx > 0) {
-        restorePreviousGridWindow();
+      } else if (scrollingUp && windowStartIdx > 0) {
+        const spacerBottom = getTopSpacerHeight(grid) + getGridRowHeight(grid) * 2;
+        if (curTop <= spacerBottom) {
+          restorePreviousGridWindow();
+        }
       }
     };
   } catch (err) {

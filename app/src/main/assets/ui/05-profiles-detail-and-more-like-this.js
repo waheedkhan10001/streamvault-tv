@@ -72,6 +72,10 @@ async function saveActiveProfileChanges() {
 
 async function switchUserProfile(profileId) {
   playNavSound();
+  await executeSwitchUserProfile(profileId, '');
+}
+
+async function executeSwitchUserProfile(profileId, pin = '') {
   if (typeof ProfileSyncManager !== 'undefined') {
     await ProfileSyncManager.flush();
   }
@@ -79,14 +83,25 @@ async function switchUserProfile(profileId) {
     const res = await fetch('/api/profiles/switch', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ id: profileId })
+      body: JSON.stringify({ id: profileId, pin })
     });
-    if (res.ok) {
-      const data = await res.json();
-      if (data.profile) {
-        currentActiveProfile = { ...data.profile };
-        window.currentActiveProfile = currentActiveProfile;
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok || data.ok === false || data.success === false) {
+      if ((data.requirePin || data.requireSetPin) && !pin) {
+        openParentalPinModal({
+          action: 'verify',
+          title: 'Leave Kids Mode',
+          subtitle: 'Enter Master PIN to switch to another profile',
+          onComplete: (verifiedPin) => executeSwitchUserProfile(profileId, verifiedPin)
+        });
+      } else {
+        showToast(data.error || 'Could not switch profile');
       }
+      return;
+    }
+    if (data.profile) {
+      currentActiveProfile = { ...data.profile };
+      window.currentActiveProfile = currentActiveProfile;
     }
   } catch (_) {}
 
@@ -207,13 +222,14 @@ async function confirmCreateProfile() {
     closeAddProfileModal();
     showToast(`✓ Profile "${name}" created`);
     
-    // Mirror to cloud worker in background if authed
+    // Mirror to cloud worker in background using the same local profile id
     const token = getStoredAuthToken();
+    const createdId = (d.profile && (d.profile.id || d.profile.profileId)) || '';
     if (token) {
       fetch(CLOUD_SYNC_BASE + '/api/profiles/create', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json', 'Authorization': 'Bearer ' + token },
-        body: JSON.stringify({ displayName: name, avatarColor: newProfileAvatarColor, theme: 'purple', isKids: newProfileIsKids })
+        body: JSON.stringify({ profileId: createdId, displayName: name, avatarColor: newProfileAvatarColor, theme: 'purple', isKids: newProfileIsKids })
       }).catch(() => null);
     }
     
@@ -253,14 +269,28 @@ function closeDeleteProfileModal() {
 async function confirmDeleteProfile() {
   playNavSound();
   const idToDelete = currentActiveProfile.id;
+  await executeDeleteProfile(idToDelete, '');
+}
+
+async function executeDeleteProfile(idToDelete, pin = '') {
   try {
     const res = await fetch('/api/profiles/delete', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ id: idToDelete })
+      body: JSON.stringify({ id: idToDelete, pin })
     });
-    const d = await res.json();
-    if (!d.ok && !d.success) {
+    const d = await res.json().catch(() => ({}));
+    if (!res.ok || (!d.ok && !d.success)) {
+      if ((d.requirePin || d.requireSetPin) && !pin) {
+        closeDeleteProfileModal();
+        openParentalPinModal({
+          action: 'verify',
+          title: 'Delete Kids Profile',
+          subtitle: 'Enter Master PIN to delete the active Kids profile',
+          onComplete: (verifiedPin) => executeDeleteProfile(idToDelete, verifiedPin)
+        });
+        return;
+      }
       showToast(d.error || 'Failed to delete profile');
       return;
     }
@@ -274,7 +304,7 @@ async function confirmDeleteProfile() {
       fetch(CLOUD_SYNC_BASE + '/api/profiles/delete', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json', 'Authorization': 'Bearer ' + token },
-        body: JSON.stringify({ profileId: idToDelete })
+        body: JSON.stringify(pin ? { profileId: idToDelete, pin } : { profileId: idToDelete })
       }).catch(() => null);
     }
     
@@ -314,36 +344,60 @@ let currentMltHideWatched = false;
 
 let selectedDetailSeason = 1;
 
+function kidsAllowBtnHtml(item) {
+  const inKids = Boolean(currentActiveProfile && currentActiveProfile.isKids);
+  if (inKids || item.isAdult || item.isExtra) return '';
+  const allowed = Boolean(item.parentAllowedForKids);
+  return `
+    <button tabindex="0" id="detailKidsAllowBtn" class="btn tv-focusable detail-action-btn ${allowed ? 'btn-watched-active' : ''}" onclick="toggleKidsAllowlist(${jsArg(item.dedupKey)})" onfocus="playNavSound()">
+      ${allowed ? '✓ Allowed in Kids' : 'Allow in Kids'}
+    </button>
+  `;
+}
+
 function getDetailActionButtonsHtml(item) {
   const isWatched = Boolean(item.isWatched);
-  const hasResume = (item.resumePositionMs && item.resumePositionMs > 30000 && !isWatched);
-  const resumeTimeStr = hasResume ? formatTime(item.resumePositionMs / 1000) : '';
+  let hasResume = (item.resumePositionMs && item.resumePositionMs > 30000 && !isWatched);
+  let resumeMs = hasResume ? Number(item.resumePositionMs) || 0 : 0;
+  let resumeTimeStr = hasResume ? formatTime(resumeMs / 1000) : '';
 
   if (item.mediaType === 'SERIES') {
-    const firstEp = (item.episodes && item.episodes.length > 0) ? item.episodes[0] : null;
-    const epId = firstEp ? firstEp.id : '';
-    const epLabel = firstEp ? `S${firstEp.season} E${firstEp.episodeNum}` : 'Episode 1';
-
+    const eps = item.episodes || [];
+    const targetEp = (item.lastEpisodeId && eps.find(e => String(e.id) === String(item.lastEpisodeId)))
+      || (eps.length > 0 ? eps[0] : null);
+    const epId = targetEp ? targetEp.id : '';
+    const epProg = (epId && item.episodeProgress && item.episodeProgress[epId]) ? item.episodeProgress[epId] : null;
+    if (epProg && epProg.resumePositionMs > 30000 && !epProg.isWatched) {
+      hasResume = true;
+      resumeMs = Number(epProg.resumePositionMs) || 0;
+      resumeTimeStr = formatTime(resumeMs / 1000);
+    } else if (epProg && epProg.isWatched) {
+      hasResume = false;
+      resumeMs = 0;
+      resumeTimeStr = '';
+    }
+    const epLabel = targetEp ? `S${targetEp.season} E${targetEp.episodeNum}` : 'Episode 1';
     return `
       <div id="detailActionButtonsContainer" style="display:flex;gap:12px;align-items:center;padding-top:10px;flex-wrap:wrap;">
         ${hasResume ? `
-          <button tabindex="0" class="btn btn-primary tv-focusable detail-action-btn" onclick="startMoviePlayback('${item.dedupKey}', 0, ${item.resumePositionMs}, '${epId}')" onfocus="playNavSound()">
+          <button tabindex="0" class="btn btn-primary tv-focusable detail-action-btn" onclick="startMoviePlayback(${jsArg(item.dedupKey)}, 0, ${resumeMs}, ${jsArg(epId)})" onfocus="playNavSound()">
             ▶ Resume ${epLabel}
           </button>
-          <button tabindex="0" class="btn tv-focusable detail-action-btn" onclick="startMoviePlayback('${item.dedupKey}', 0, 0, '${epId}')" onfocus="playNavSound()">
+          <button tabindex="0" class="btn tv-focusable detail-action-btn" onclick="startMoviePlayback(${jsArg(item.dedupKey)}, 0, 0, ${jsArg(epId)})" onfocus="playNavSound()">
             ↺ Restart
           </button>
         ` : `
-          <button tabindex="0" class="btn btn-primary tv-focusable detail-action-btn" onclick="startMoviePlayback('${item.dedupKey}', 0, 0, '${epId}')" onfocus="playNavSound()">
+          <button tabindex="0" class="btn btn-primary tv-focusable detail-action-btn" onclick="startMoviePlayback(${jsArg(item.dedupKey)}, 0, 0, ${jsArg(epId)})" onfocus="playNavSound()">
             ▶ Play ${epLabel}
           </button>
         `}
-        <button tabindex="0" id="detailWatchlistBtn" class="btn tv-focusable detail-action-btn" onclick="toggleWatchlist('${item.dedupKey}')" onfocus="playNavSound()">
+        <button tabindex="0" id="detailWatchlistBtn" class="btn tv-focusable detail-action-btn" onclick="toggleWatchlist(${jsArg(item.dedupKey)})" onfocus="playNavSound()">
           ${item.inWatchlist ? '✓ In My List' : '+ Add to List'}
         </button>
-        <button tabindex="0" id="detailWatchedBtn" class="btn tv-focusable detail-action-btn ${isWatched ? 'btn-watched-active' : ''}" onclick="toggleWatchedCoupled('${item.dedupKey}')" onfocus="playNavSound()">
+        <button tabindex="0" id="detailWatchedBtn" class="btn tv-focusable detail-action-btn ${isWatched ? 'btn-watched-active' : ''}" onclick="toggleWatchedCoupled(${jsArg(item.dedupKey)})" onfocus="playNavSound()">
           ${isWatched ? '✓ Watched' : 'Mark Watched'}
         </button>
+        ${kidsAllowBtnHtml(item)}
         ${hasResume ? `<span style="font-size:12px;color:var(--theme-border);font-weight:700;margin-left:4px;">(at ${resumeTimeStr})</span>` : ''}
       </div>
     `;
@@ -352,23 +406,24 @@ function getDetailActionButtonsHtml(item) {
   return `
     <div id="detailActionButtonsContainer" style="display:flex;gap:12px;align-items:center;padding-top:10px;flex-wrap:wrap;">
       ${hasResume ? `
-        <button tabindex="0" class="btn btn-primary tv-focusable detail-action-btn" onclick="startMoviePlayback('${item.dedupKey}', 0, ${item.resumePositionMs})" onfocus="playNavSound()">
+        <button tabindex="0" class="btn btn-primary tv-focusable detail-action-btn" onclick="startMoviePlayback(${jsArg(item.dedupKey)}, 0, ${Number(item.resumePositionMs) || 0})" onfocus="playNavSound()">
           ▶ Resume
         </button>
-        <button tabindex="0" class="btn tv-focusable detail-action-btn" onclick="startMoviePlayback('${item.dedupKey}', 0, 0)" onfocus="playNavSound()">
+        <button tabindex="0" class="btn tv-focusable detail-action-btn" onclick="startMoviePlayback(${jsArg(item.dedupKey)}, 0, 0)" onfocus="playNavSound()">
           ↺ Restart
         </button>
       ` : `
-        <button tabindex="0" class="btn btn-primary tv-focusable detail-action-btn" onclick="startMoviePlayback('${item.dedupKey}', 0, 0)" onfocus="playNavSound()">
+        <button tabindex="0" class="btn btn-primary tv-focusable detail-action-btn" onclick="startMoviePlayback(${jsArg(item.dedupKey)}, 0, 0)" onfocus="playNavSound()">
           ▶ Watch Now
         </button>
       `}
-      <button tabindex="0" id="detailWatchlistBtn" class="btn tv-focusable detail-action-btn" onclick="toggleWatchlist('${item.dedupKey}')" onfocus="playNavSound()">
+      <button tabindex="0" id="detailWatchlistBtn" class="btn tv-focusable detail-action-btn" onclick="toggleWatchlist(${jsArg(item.dedupKey)})" onfocus="playNavSound()">
         ${item.inWatchlist ? '✓ In My List' : '+ Add to List'}
       </button>
-      <button tabindex="0" id="detailWatchedBtn" class="btn tv-focusable detail-action-btn ${isWatched ? 'btn-watched-active' : ''}" onclick="toggleWatchedCoupled('${item.dedupKey}')" onfocus="playNavSound()">
+      <button tabindex="0" id="detailWatchedBtn" class="btn tv-focusable detail-action-btn ${isWatched ? 'btn-watched-active' : ''}" onclick="toggleWatchedCoupled(${jsArg(item.dedupKey)})" onfocus="playNavSound()">
         ${isWatched ? '✓ Watched' : 'Mark Watched'}
       </button>
+      ${kidsAllowBtnHtml(item)}
       ${hasResume ? `<span style="font-size:12px;color:var(--theme-border);font-weight:700;margin-left:4px;">(at ${resumeTimeStr})</span>` : ''}
       ${(item.versions && item.versions.length > 1) ? `
         <div id="detailVersionsContainer" style="display:flex;gap:8px;align-items:center;width:100%;margin-top:6px;flex-wrap:wrap;">
@@ -388,7 +443,7 @@ function getDetailActionButtonsHtml(item) {
             return `
               <button tabindex="0" class="btn tv-focusable detail-version-pill"
                       style="padding:4px 10px;font-size:11px;border-radius:6px;border:1px solid ${isCam ? '#EF4444' : vIdx === 0 ? 'var(--theme-accent)' : '#2D3345'};background:${isCam ? 'rgba(239,68,68,0.15)' : vIdx === 0 ? 'rgba(var(--theme-accent-rgb),0.2)' : 'rgba(255,255,255,0.05)'};color:${isCam ? '#FCA5A5' : vIdx === 0 ? 'var(--theme-pale)' : '#9CA3AF'};"
-                      onclick="startMoviePlayback('${item.dedupKey}', ${vIdx}, 0)" onfocus="playNavSound()">
+                      onclick="startMoviePlayback(${jsArg(item.dedupKey)}, ${Number(vIdx) || 0}, 0)" onfocus="playNavSound()">
                 ▶ ${escapeHtml(vLabel)}
               </button>
             `;
@@ -404,18 +459,28 @@ function renderEpisodeCardsHtml(item, season) {
   if (eps.length === 0) {
     return '<div style="color:var(--muted);font-size:13px;padding:12px 0;">No episodes found for Season ' + season + '.</div>';
   }
-  return eps.map(ep => `
-    <div tabindex="0" class="episode-card tv-focusable" onclick="startMoviePlayback('${item.dedupKey}', 0, 0, '${ep.id}')" onfocus="playNavSound()">
+  return eps.map(ep => {
+    const epProg = (item.episodeProgress && item.episodeProgress[ep.id]) ? item.episodeProgress[ep.id] : ep;
+    const epWatched = Boolean(epProg && epProg.isWatched);
+    const epResume = (!epWatched && epProg && epProg.resumePositionMs > 30000) ? Number(epProg.resumePositionMs) : 0;
+    const badgeRight = epWatched
+      ? '<span style="font-size:11px;color:#10B981;font-weight:700;">✓ Watched</span>'
+      : (epResume > 0
+          ? `<span style="font-size:11px;color:var(--theme-border);font-weight:700;">▶ ${formatTime(epResume / 1000)}</span>`
+          : (ep.durationSecs > 0 ? `<span style="font-size:11px;color:#9CA3AF;font-weight:700;">${Math.round(ep.durationSecs / 60)} min</span>` : ''));
+    return `
+    <div tabindex="0" class="episode-card tv-focusable" onclick="startMoviePlayback(${jsArg(item.dedupKey)}, 0, -1, ${jsArg(ep.id)})" onfocus="playNavSound()">
       <div style="display:flex;justify-content:space-between;align-items:center;">
         <span class="episode-badge">S${ep.season} E${ep.episodeNum}</span>
-        ${ep.durationSecs > 0 ? `<span style="font-size:11px;color:#9CA3AF;font-weight:700;">${Math.round(ep.durationSecs / 60)} min</span>` : ''}
+        ${badgeRight}
       </div>
       <div>
         <div class="episode-title">${escapeHtml(ep.title || 'Episode ' + ep.episodeNum)}</div>
         <div class="episode-plot">${escapeHtml(ep.plot || 'Play this episode.')}</div>
       </div>
     </div>
-  `).join('');
+  `;
+  }).join('');
 }
 
 function selectSeriesSeason(s) {
@@ -459,7 +524,7 @@ function renderRelatedStripHtml(related, item) {
   }
   if (related.length < 8) return related.map((r) => renderPosterCard(r)).join('');   // fewer than a full row: nothing more to show
   return related.map((r) => renderPosterCard(r)).join('') + `
-    <div tabindex="0" class="poster-card show-more-card tv-focusable" onclick="openFullMltCatalog('${item.dedupKey}')" onfocus="playNavSound()">
+    <div tabindex="0" class="poster-card show-more-card tv-focusable" onclick="openFullMltCatalog(${jsArg(item.dedupKey)})" onfocus="playNavSound()">
       <div class="poster-img-wrap" style="display:flex;flex-direction:column;align-items:center;justify-content:center;background:linear-gradient(145deg, rgba(var(--theme-deep-rgb),0.36) 0%, var(--card) 100%);border:1px solid rgba(var(--theme-border-rgb),0.35);border-radius:10px;">
         <div style="width:44px;height:44px;border-radius:50%;background:rgba(var(--theme-deep-rgb),0.35);display:flex;align-items:center;justify-content:center;margin-bottom:10px;border:1.5px solid var(--theme-border);box-shadow:0 4px 14px rgba(var(--theme-deep-rgb),0.4);">
           <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="#FFFFFF" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round"><line x1="5" y1="12" x2="19" y2="12"></line><polyline points="12 5 19 12 12 19"></polyline></svg>
@@ -554,7 +619,7 @@ async function openDetailModal(dedupKey, matchMode = null, hideWatched = null) {
 
     ov.innerHTML = `
       <!-- Ambient Fullscreen Blurred Backdrop -->
-      <div style="position:fixed;inset:0;background-image:url('${backdrop}');background-size:cover;background-position:center 20%;filter:brightness(0.18) blur(22px);transform:scale(1.08);z-index:0;pointer-events:none;"></div>
+      <div style="position:fixed;inset:0;background-image:url('${backdrop}');background-size:cover;background-position:center 20%;opacity:0.2;z-index:0;pointer-events:none;"></div>
       <div style="position:fixed;inset:0;background:linear-gradient(90deg, var(--bg) 0%, rgba(9,7,20,0.88) 48%, rgba(9,7,20,0.96) 100%);z-index:1;pointer-events:none;"></div>
 
       <div style="position:relative;z-index:2;height:100%;display:flex;flex-direction:column;justify-content:space-between;max-width:1240px;margin:0 auto;width:100%;">
@@ -593,7 +658,7 @@ async function openDetailModal(dedupKey, matchMode = null, hideWatched = null) {
                 <span style="font-size:11px;color:var(--muted);margin-right:6px;">Your Rating:</span>
                 ${[1,2,3,4,5].map((s) => `
                   <span tabindex="0" class="star-btn tv-focusable ${userStarRating >= s ? 'gold' : ''}"
-                        onclick="toggleUserRating('${item.dedupKey}', ${s})"
+                        onclick="toggleUserRating(${jsArg(item.dedupKey)}, ${Number(s) || 0})"
                         title="Click to rate ${s} stars">★</span>
                 `).join('')}
                 <span id="userRatingLabel" style="font-size:11px;color:#F59E0B;margin-left:8px;font-weight:700;">
@@ -626,7 +691,7 @@ async function openDetailModal(dedupKey, matchMode = null, hideWatched = null) {
               </div>
               <div id="seasonPillsContainer" style="display:flex;gap:8px;align-items:center;">
                 ${seasons.map(s => `
-                  <button tabindex="0" class="season-pill tv-focusable ${s === selectedDetailSeason ? 'active' : ''}" data-season="${s}" onclick="selectSeriesSeason(${s})">Season ${s}</button>
+                  <button tabindex="0" class="season-pill tv-focusable ${s === selectedDetailSeason ? 'active' : ''}" data-season="${s}" onclick="selectSeriesSeason(${Number(s) || 0})">Season ${s}</button>
                 `).join('')}
               </div>
             </div>
@@ -640,11 +705,11 @@ async function openDetailModal(dedupKey, matchMode = null, hideWatched = null) {
             <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:10px;flex-wrap:wrap;gap:8px;">
               <div style="font-size:18px;font-weight:800;">More Like This</div>
               <div class="mlt-filter-chips">
-                <button tabindex="0" class="mlt-chip tv-focusable ${currentMltMode === 'everything' ? 'active' : ''}" data-mode="everything" onclick="changeMltMode('${item.dedupKey}', 'everything')">Everything</button>
-                <button tabindex="0" class="mlt-chip tv-focusable ${currentMltMode === 'story' ? 'active' : ''}" data-mode="story" onclick="changeMltMode('${item.dedupKey}', 'story')">Story & Tone</button>
-                <button tabindex="0" class="mlt-chip tv-focusable ${currentMltMode === 'setting' ? 'active' : ''}" data-mode="setting" onclick="changeMltMode('${item.dedupKey}', 'setting')">Setting</button>
-                <button tabindex="0" class="mlt-chip tv-focusable ${currentMltMode === 'cast_director' ? 'active' : ''}" data-mode="cast_director" onclick="changeMltMode('${item.dedupKey}', 'cast_director')">Cast & Director</button>
-                <button tabindex="0" id="mltHideWatchedChip" class="mlt-chip tv-focusable ${currentMltHideWatched ? 'active' : ''}" onclick="toggleMltHideWatched('${item.dedupKey}')">Hide Watched</button>
+                <button tabindex="0" class="mlt-chip tv-focusable ${currentMltMode === 'everything' ? 'active' : ''}" data-mode="everything" onclick="changeMltMode(${jsArg(item.dedupKey)}, 'everything')">Everything</button>
+                <button tabindex="0" class="mlt-chip tv-focusable ${currentMltMode === 'story' ? 'active' : ''}" data-mode="story" onclick="changeMltMode(${jsArg(item.dedupKey)}, 'story')">Story & Tone</button>
+                <button tabindex="0" class="mlt-chip tv-focusable ${currentMltMode === 'setting' ? 'active' : ''}" data-mode="setting" onclick="changeMltMode(${jsArg(item.dedupKey)}, 'setting')">Setting</button>
+                <button tabindex="0" class="mlt-chip tv-focusable ${currentMltMode === 'cast_director' ? 'active' : ''}" data-mode="cast_director" onclick="changeMltMode(${jsArg(item.dedupKey)}, 'cast_director')">Cast & Director</button>
+                <button tabindex="0" id="mltHideWatchedChip" class="mlt-chip tv-focusable ${currentMltHideWatched ? 'active' : ''}" onclick="toggleMltHideWatched(${jsArg(item.dedupKey)})">Hide Watched</button>
               </div>
             </div>
             <div class="poster-strip" id="mltPosterStrip" style="min-height:115px;padding:16px 20px 22px 20px;overflow-y:visible;overflow-x:auto;">
@@ -706,7 +771,7 @@ async function openDetailModal(dedupKey, matchMode = null, hideWatched = null) {
                   return `
                     <button tabindex="0" class="btn tv-focusable detail-version-pill"
                             style="padding:4px 10px;font-size:11px;border-radius:6px;border:1px solid ${isCam ? '#EF4444' : vIdx === 0 ? 'var(--theme-accent)' : '#2D3345'};background:${isCam ? 'rgba(239,68,68,0.15)' : vIdx === 0 ? 'rgba(var(--theme-accent-rgb),0.2)' : 'rgba(255,255,255,0.05)'};color:${isCam ? '#FCA5A5' : vIdx === 0 ? 'var(--theme-pale)' : '#9CA3AF'};"
-                            onclick="startMoviePlayback('${item.dedupKey}', ${vIdx}, 0)" onfocus="playNavSound()">
+                            onclick="startMoviePlayback(${jsArg(item.dedupKey)}, ${Number(vIdx) || 0}, 0)" onfocus="playNavSound()">
                       ▶ ${escapeHtml(vLabel)}
                     </button>
                   `;
@@ -727,7 +792,7 @@ function startDetailPreviewBuffer(item) {
   previewBufferTimeout = setTimeout(async () => {
     const ver = (item.versions || [])[0] || { streamId: item.primaryStreamId, containerExtension: 'mp4' };
     const typePart = item.mediaType === 'SERIES' ? 'series' : 'movie';
-    const directUrl = await resolveStreamUrl(typePart, ver.streamId, ver.containerExtension || 'mp4');
+    const directUrl = await resolveStreamUrl(typePart, ver.streamId, ver.containerExtension || 'mp4', false, item.dedupKey);
     if (!directUrl) return;
     const proxyUrl = `/api/stream-proxy?url=${encodeURIComponent(directUrl)}`;
 
@@ -850,6 +915,32 @@ async function toggleWatchedCoupled(dedupKey) {
   } catch (_) {}
 }
 
+async function toggleKidsAllowlist(dedupKey) {
+  playNavSound();
+  const nextAllowed = !(selectedDetailItem && selectedDetailItem.parentAllowedForKids);
+  try {
+    const res = await fetch('/api/kids/allowlist', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ dedupKey, allowed: nextAllowed })
+    });
+    const d = await res.json().catch(() => ({}));
+    if (!d.ok) {
+      showToast(d.error || 'Could not update Kids allowlist');
+      return;
+    }
+    if (selectedDetailItem && selectedDetailItem.dedupKey === dedupKey) {
+      selectedDetailItem.parentAllowedForKids = Boolean(d.allowed);
+    }
+    const btn = document.getElementById('detailKidsAllowBtn');
+    if (btn) {
+      btn.innerText = d.allowed ? '✓ Allowed in Kids' : 'Allow in Kids';
+      btn.classList.toggle('btn-watched-active', Boolean(d.allowed));
+    }
+    showToast(d.allowed ? '✓ Title allowed for Kids profiles' : 'Removed from Kids allowlist');
+  } catch (_) {}
+}
+
 async function toggleWatchlist(dedupKey) {
   playNavSound();
   try {
@@ -925,7 +1016,7 @@ async function openFullMltCatalog(dedupKey) {
   vp.innerHTML = `
     <div style="padding:0 0 6px 0;">
       <div style="display:flex;align-items:center;gap:12px;margin-bottom:10px;">
-        <button tabindex="0" id="mltPageBack" class="btn tv-focusable" style="padding:7px 14px;font-size:12px;" onclick="openDetailModal('${dedupKey}')">← Back</button>
+        <button tabindex="0" id="mltPageBack" class="btn tv-focusable" style="padding:7px 14px;font-size:12px;" onclick="openDetailModal(${jsArg(dedupKey)})">← Back</button>
         <div style="font-size:18px;font-weight:900;color:#fff;">More like ${escapeHtml(mltPageState.title)}</div>
       </div>
       <div id="mltPageNote" style="font-size:11px;color:#9CA3AF;margin-bottom:10px;">Closest matches first.</div>

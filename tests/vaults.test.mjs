@@ -139,10 +139,15 @@ async function run() {
   check('when the timer fires, everything is locked and the user is sent Home', !st.adult && !st.extras && (await page.evaluate(() => currentTab)) === 'HOME', JSON.stringify(st));
 
   console.log('\n8. App to background / TV off');
-  await page.evaluate(() => { window.__s.adult = true; window.__s.extras = true; appStatus.parentalControl.showAdult = true; appStatus.parentalControl.showExtras = true; renderSidebar(); });
+  await page.evaluate(() => {
+    window.__s.adult = true; window.__s.extras = true; appStatus.parentalControl.showAdult = true; appStatus.parentalControl.showExtras = true; renderSidebar();
+    selectedDetailItem = { dedupKey: 'adult_test', isAdult: true, cleanTitle: 'Restricted Title' };
+    const ov = document.getElementById('detailOverlay'); if (ov) { ov.style.display = 'flex'; ov.innerHTML = '<div>18+</div>'; }
+  });
   await page.evaluate(() => window.lockParentalControls()); await sleep(500);
   st = await state(page); tabs = await navTabs(page);
-  check('background lock closes both', !st.adult && !st.extras && !tabs.includes('VAULT_18') && !tabs.includes('EXTRAS'), JSON.stringify(st));
+  const detClosed = await page.evaluate(() => { const ov = document.getElementById('detailOverlay'); return !ov || ov.style.display === 'none'; });
+  check('background lock closes both and closes open 18+ detail screen', !st.adult && !st.extras && !tabs.includes('VAULT_18') && !tabs.includes('EXTRAS') && detClosed, JSON.stringify({ st, detClosed }));
 
   console.log('\n9. Kids mode');
   await page.evaluate(() => { window.__s.adult = true; window.__s.extras = true; appStatus.parentalControl.showAdult = true; appStatus.parentalControl.showExtras = true; renderSidebar(); });

@@ -2,12 +2,20 @@ package com.streamvault.tv
 
 import android.content.Context
 import androidx.test.core.app.ApplicationProvider
+import com.streamvault.tv.data.AppApiRouter
+import com.streamvault.tv.data.CatalogSyncEngine
 import com.streamvault.tv.data.ContentCertifications
+import com.streamvault.tv.data.LiveChannel
 import com.streamvault.tv.data.MediaItem
 import com.streamvault.tv.data.MediaType
 import com.streamvault.tv.data.PreferencesManager
 import com.streamvault.tv.data.StreamVaultDatabase
+import com.streamvault.tv.data.SubtitleFilterMode
 import com.streamvault.tv.data.SuperFilterState
+import com.streamvault.tv.data.XtreamCredentials
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import org.json.JSONObject
 import org.junit.After
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -297,6 +305,343 @@ class RobolectricSecurityAndContentTest {
         assertEquals("PIN lockout must be cleared", 0L, prefs.getPinLockoutUntil())
         assertEquals("Active profile must be cleared", "", prefs.getActiveProfileId())
         assertFalse("Auth session must be false", prefs.hasActiveSession())
+    }
+
+    // =========================================================================
+    // 4. ROUND 1 GUARDRAILS (Kids switch/delete PIN, detail/stream locks, restore, category retry)
+    // =========================================================================
+
+    private fun makeRouter(): AppApiRouter {
+        val sync = CatalogSyncEngine(db, prefs, CoroutineScope(Dispatchers.IO))
+        return AppApiRouter(context, db, prefs, sync)
+    }
+
+    @Test
+    fun testKidsProfileSwitchAndDeleteRequireMasterPin() {
+        prefs.setAuthToken("tok_test")
+        prefs.setParentalPin(null, "5678")
+        val adultPrimary = db.ensureDefaultProfile("Parent")
+        val kidsProf = db.createProfile("Kiddo", "#10B981", "purple", true)!!
+        prefs.setActiveProfileId(kidsProf.id)
+        val router = makeRouter()
+
+        val switchNoPin = JSONObject(router.handle("POST", "/api/profiles/switch", """{"id":"${adultPrimary.id}"}""", "Bearer tok_test"))
+        assertFalse(switchNoPin.optBoolean("ok", true))
+        assertTrue(switchNoPin.optBoolean("requirePin", false))
+
+        val switchWrongPin = JSONObject(router.handle("POST", "/api/profiles/switch", """{"id":"${adultPrimary.id}","pin":"0000"}""", "Bearer tok_test"))
+        assertFalse(switchWrongPin.optBoolean("ok", true))
+
+        val delNoPin = JSONObject(router.handle("POST", "/api/profiles/delete", """{"id":"${kidsProf.id}"}""", "Bearer tok_test"))
+        assertFalse(delNoPin.optBoolean("ok", true))
+        assertTrue(delNoPin.optBoolean("requirePin", false))
+
+        val switchOk = JSONObject(router.handle("POST", "/api/profiles/switch", """{"id":"${adultPrimary.id}","pin":"5678"}""", "Bearer tok_test"))
+        assertTrue(switchOk.optBoolean("ok", false))
+
+        prefs.setActiveProfileId(kidsProf.id)
+        val delOk = JSONObject(router.handle("POST", "/api/profiles/delete", """{"id":"${kidsProf.id}","pin":"5678"}""", "Bearer tok_test"))
+        assertTrue(delOk.optBoolean("ok", false))
+        router.shutdown()
+    }
+
+    @Test
+    fun testDetailRelatedProbeAndStreamUrlEnforceLocksAndExtension() {
+        prefs.setAuthToken("tok_test")
+        prefs.saveCredentials(XtreamCredentials(serverUrl = "http://iptv.example.com:8080", username = "u", password = "p"))
+        prefs.setParentalPin(null, "4321")
+        val adultProf = db.ensureDefaultProfile("Parent")
+        val kidsProf = db.createProfile("Kids", "#10B981", "purple", true)!!
+        db.upsertMediaBatch(
+            listOf(
+                createTestMediaItem("m_g", "Happy Film", "G", isAdult = false),
+                createTestMediaItem("m_pg", "PG Film", "PG", isAdult = false),
+                createTestMediaItem("m_adult", "Adult Film", "NC-17", isAdult = true),
+                createTestMediaItem("m_extra", "Dance Clip", "", isAdult = false).copy(isExtra = true, categoryName = "Dance Mix")
+            ),
+            markNewIfInserted = false
+        )
+        db.upsertLiveChannels(listOf(LiveChannel("live_xxx", "Adult Live", "", "99", "XXX 18+")))
+        val router = makeRouter()
+
+        // Adult profile with vaults locked: detail/related/probe/stream-url block 18+ and Extras
+        prefs.setActiveProfileId(adultProf.id)
+        prefs.lockAllVaults()
+        assertFalse(JSONObject(router.handle("GET", "/api/detail?dedupKey=m_adult", "", "Bearer tok_test")).optBoolean("ok", true))
+        assertFalse(JSONObject(router.handle("GET", "/api/related?dedupKey=m_extra", "", "Bearer tok_test")).optBoolean("ok", true))
+        assertFalse(JSONObject(router.handle("GET", "/api/probe-versions?dedupKey=m_adult", "", "Bearer tok_test")).optBoolean("ok", true))
+        assertFalse(JSONObject(router.handle("POST", "/api/stream-url", """{"kind":"movie","id":"stream_m_adult","ext":"mp4"}""", "Bearer tok_test")).optBoolean("ok", true))
+        assertFalse(JSONObject(router.handle("POST", "/api/stream-url", """{"kind":"live","id":"live_xxx"}""", "Bearer tok_test")).optBoolean("ok", true))
+
+        // Extension allowlist ^[A-Za-z0-9]{1,8}$ rejects bad characters and overlong values
+        assertFalse(JSONObject(router.handle("POST", "/api/stream-url", """{"kind":"movie","id":"stream_m_g","ext":"../evil"}""", "Bearer tok_test")).optBoolean("ok", true))
+        assertFalse(JSONObject(router.handle("POST", "/api/stream-url", """{"kind":"movie","id":"stream_m_g","ext":"mp4?x=1"}""", "Bearer tok_test")).optBoolean("ok", true))
+        assertFalse(JSONObject(router.handle("POST", "/api/stream-url", """{"kind":"movie","id":"stream_m_g","ext":"toolongext"}""", "Bearer tok_test")).optBoolean("ok", true))
+        assertTrue(JSONObject(router.handle("POST", "/api/stream-url", """{"kind":"movie","id":"stream_m_g","ext":"mkv"}""", "Bearer tok_test")).optBoolean("ok", false))
+
+        // Kids profile blocks PG on detail, related, probe-versions, and stream-url while allowing G
+        prefs.setActiveProfileId(kidsProf.id)
+        assertFalse(JSONObject(router.handle("GET", "/api/detail?dedupKey=m_pg", "", "Bearer tok_test")).optBoolean("ok", true))
+        assertFalse(JSONObject(router.handle("GET", "/api/related?dedupKey=m_pg", "", "Bearer tok_test")).optBoolean("ok", true))
+        assertFalse(JSONObject(router.handle("GET", "/api/probe-versions?dedupKey=m_pg", "", "Bearer tok_test")).optBoolean("ok", true))
+        assertFalse(JSONObject(router.handle("POST", "/api/stream-url", """{"kind":"movie","id":"stream_m_pg","ext":"mp4"}""", "Bearer tok_test")).optBoolean("ok", true))
+        assertTrue(JSONObject(router.handle("POST", "/api/stream-url", """{"kind":"movie","id":"stream_m_g","ext":"mp4"}""", "Bearer tok_test")).optBoolean("ok", false))
+        router.shutdown()
+    }
+
+    @Test
+    fun testPinRestoreOnlySetsMissingPin() {
+        prefs.setAuthToken("tok_test")
+        val router = makeRouter()
+
+        // First restore on missing PIN succeeds (#9 requires valid 64-hex or pbkdf2 hash)
+        val h1 = "a".repeat(64)
+        val h2 = "b".repeat(64)
+        val first = JSONObject(router.handle("POST", "/api/parental-pin", """{"action":"restore","pinHash":"$h1","pinSalt":"salt1234"}""", "Bearer tok_test"))
+        assertTrue(first.optBoolean("success", false))
+        assertEquals(h1, prefs.getPinHash())
+
+        // Second restore must NOT overwrite existing PIN
+        val second = JSONObject(router.handle("POST", "/api/parental-pin", """{"action":"restore","pinHash":"$h2","pinSalt":"salt5678"}""", "Bearer tok_test"))
+        assertFalse(second.optBoolean("success", true))
+        assertEquals(h1, prefs.getPinHash())
+        router.shutdown()
+    }
+
+    @Test
+    fun testCategoryMapFetchRetriesAndReturnsNullOnPersistentFailure() {
+        val sync = CatalogSyncEngine(db, prefs, CoroutineScope(Dispatchers.IO))
+        var attempts = 0
+        val failed = sync.fetchCategoryMapWithRetry(
+            url = "http://invalid.test/cat",
+            maxAttempts = 3,
+            backoffMs = 0L,
+            sleepFn = {},
+            fetchRaw = { attempts++; null }
+        )
+        assertEquals(3, attempts)
+        assertNull(failed)
+
+        var okAttempts = 0
+        val recovered = sync.fetchCategoryMapWithRetry(
+            url = "http://invalid.test/cat",
+            maxAttempts = 3,
+            backoffMs = 0L,
+            sleepFn = {},
+            fetchRaw = {
+                okAttempts++
+                if (okAttempts < 2) "{not-an-array}" else """[{"category_id":"9","category_name":"Action"}]"""
+            }
+        )
+        assertEquals(2, okAttempts)
+        assertEquals("Action", recovered?.get("9"))
+    }
+
+    @Test
+    fun testPerProfileRatingsAndProgressStayIsolated() {
+        val m = createTestMediaItem("iso_mov", "Isolated Title", certification = "PG", isAdult = false)
+        db.upsertMediaBatch(listOf(m), markNewIfInserted = false)
+        val p1 = db.createProfile("User One", "#7C3AED", "purple", false, requestedId = "prof_iso_1")!!
+        val p2 = db.createProfile("User Two", "#059669", "purple", false, requestedId = "prof_iso_2")!!
+        assertEquals("prof_iso_1", p1.id)
+        assertEquals("prof_iso_2", p2.id)
+
+        db.setUserStarRating("iso_mov", 4.0, p1.id)
+        db.savePlaybackProgress("iso_mov", 600_000L, 600_000L, p1.id, explicitWatched = true)
+
+        val globalItem = db.getItemByDedupKey("iso_mov")!!
+        assertEquals(8.0, globalItem.rating, 0.01)
+        assertFalse(globalItem.isWatched)
+
+        val p2Item = db.getItemByDedupKey("iso_mov", p2.id)!!
+        assertEquals(8.0, p2Item.rating, 0.01)
+        assertEquals(0.0, p2Item.userRating, 0.01)
+        assertFalse(p2Item.isWatched)
+
+        val p1Item = db.getItemByDedupKey("iso_mov", p1.id)!!
+        assertEquals(4.0, p1Item.userRating, 0.01)
+        assertTrue(p1Item.isWatched)
+    }
+
+    @Test
+    fun testExplicitSyncStatesLivePaginationAndUpdateCheck() {
+        db.upsertMediaBatch(
+            listOf(createTestMediaItem("sync_mov", "Sync Movie", certification = "PG", isAdult = false)),
+            markNewIfInserted = false
+        )
+        db.upsertLiveChannels(
+            listOf(
+                LiveChannel("c1", "Ch 1", categoryName = "News"),
+                LiveChannel("c2", "Ch 2", categoryName = "News"),
+                LiveChannel("c3", "Ch 3", categoryName = "News"),
+                LiveChannel("c4", "Ch 4", categoryName = "News")
+            )
+        )
+        val router = makeRouter()
+
+        val auth = "Bearer tok_test"
+        val wlTrue = JSONObject(router.handle("POST", "/api/watchlist/toggle", """{"dedupKey":"sync_mov","inWatchlist":true}""", auth))
+        assertTrue(wlTrue.optBoolean("inWatchlist", false))
+        val wlStillTrue = JSONObject(router.handle("POST", "/api/watchlist/toggle", """{"dedupKey":"sync_mov","inWatchlist":true}""", auth))
+        assertTrue(wlStillTrue.optBoolean("inWatchlist", false))
+
+        val pId = JSONObject(router.handle("GET", "/api/profiles", "", auth)).getString("activeProfileId")
+        JSONObject(router.handle("POST", "/api/progress", """{"dedupKey":"sync_mov","positionMs":0,"durationMs":600000,"isWatched":true}""", auth))
+        assertTrue(db.getItemByDedupKey("sync_mov", pId)!!.isWatched)
+        JSONObject(router.handle("POST", "/api/progress", """{"dedupKey":"sync_mov","positionMs":5000,"durationMs":600000,"isWatched":false}""", auth))
+        assertFalse(db.getItemByDedupKey("sync_mov", pId)!!.isWatched)
+
+        JSONObject(router.handle("POST", "/api/rate", """{"dedupKey":"sync_mov","rating":5}""", auth))
+        assertEquals(5.0, db.getItemByDedupKey("sync_mov", pId)!!.userRating, 0.01)
+        JSONObject(router.handle("POST", "/api/rate", """{"dedupKey":"sync_mov","rating":0}""", auth))
+        assertEquals(0.0, db.getItemByDedupKey("sync_mov", pId)!!.userRating, 0.01)
+
+        val livePage = JSONObject(router.handle("GET", "/api/live?tab=ALL&limit=2&offset=1", "", auth))
+        assertEquals(2, livePage.getJSONArray("channels").length())
+        assertEquals(4, livePage.getInt("totalMatched"))
+        assertTrue(livePage.getBoolean("hasMore"))
+
+        assertTrue(router.isVersionNewer("2.10.0", "2.9.2"))
+        assertFalse(router.isVersionNewer("2.9.2", "2.9.2"))
+        assertFalse(router.isVersionNewer("2.9.1", "2.9.2"))
+        router.shutdown()
+    }
+
+    @Test
+    fun testDbBackupAndSafetyNetOnUpgrade() {
+        db.upsertMediaBatch(listOf(createTestMediaItem("bak_mov", "Backup Film", "G", false)), markNewIfInserted = false)
+        db.onUpgrade(db.writableDatabase, 3, 4)
+        val dir = java.io.File(context.filesDir, "db_backups")
+        val backups = dir.listFiles()?.filter { it.name.endsWith(".bak") } ?: emptyList()
+        assertTrue("Migration must create a backup file", backups.isNotEmpty())
+        assertNotNull(db.getItemByDedupKey("bak_mov"))
+    }
+
+    @Test
+    fun testWholeWordAdultAndTmdbImdbFlags() {
+        assertFalse(StreamVaultDatabase.checkIsAdult("Young Adult", "Young Adult (2011)", "Comedy", "Drama"))
+        assertFalse(StreamVaultDatabase.checkIsAdult("Naughty or Nice", "Naughty or Nice (2012)", "Holiday", "Comedy"))
+        assertTrue(StreamVaultDatabase.checkIsAdult("Innocent Title", "Innocent Title", "Drama", "Drama", tmdbAdult = true))
+        assertTrue(StreamVaultDatabase.checkIsAdult("Innocent Title", "Innocent Title", "Drama", "Drama", imdbIsAdult = true))
+        assertTrue(StreamVaultDatabase.checkIsAdult("Title", "Title", "Adult 18+", "Drama"))
+    }
+
+    @Test
+    fun testKidsRegionalCertsAndParentAllowlist() {
+        assertEquals("U", ContentCertifications.normalizeAllAgesCertification("FR", "U"))
+        assertEquals("G", ContentCertifications.normalizeAllAgesCertification("BR", "L"))
+        assertNull(ContentCertifications.normalizeAllAgesCertification("US", "PG"))
+
+        val pg = createTestMediaItem("pg_allow", "Family PG Movie", certification = "PG", isAdult = false)
+        val adult = createTestMediaItem("xxx_nope", "Private Adult", certification = "R", isAdult = true)
+        db.upsertMediaBatch(listOf(pg, adult), markNewIfInserted = false)
+
+        assertFalse(db.isKidsAllowed("pg_allow"))
+        val router = makeRouter()
+        val auth = "Bearer tok_test"
+        val res = JSONObject(router.handle("POST", "/api/kids/allowlist", """{"dedupKey":"pg_allow","allowed":true}""", auth))
+        assertTrue(res.optBoolean("ok", false))
+        assertTrue(db.isKidsAllowed("pg_allow"))
+
+        val kids = db.queryMedia(SuperFilterState(), isKids = true)
+        assertTrue(kids.any { it.dedupKey == "pg_allow" })
+        assertFalse(db.allowTitleForKids("xxx_nope"))
+        router.shutdown()
+    }
+
+    @Test
+    fun testSearchAccentFoldingLikeEscapingAndOnlineSubtitlesFilter() {
+        val amelie = createTestMediaItem("amelie_2001", "Amélie", certification = "R", isAdult = false).copy(
+            cast = listOf("Audrey_Tautou"),
+            director = "100% RealDirector",
+            tmdbId = 194,
+            hasOnlineSubtitles = false
+        )
+        val decoy = createTestMediaItem("decoy_1", "Plain Film", certification = "R", isAdult = false).copy(
+            cast = listOf("AudreyXTautou"),
+            director = "100XYZ RealDirector",
+            tmdbId = 550,
+            hasOnlineSubtitles = false
+        )
+        db.upsertMediaBatch(listOf(amelie, decoy), markNewIfInserted = false)
+
+        val accentHits = db.queryMedia(SuperFilterState(searchQuery = "amelie"))
+        assertEquals(listOf("amelie_2001"), accentHits.map { it.dedupKey })
+
+        val actorHits = db.queryMedia(SuperFilterState(actorFilter = "Audrey_Tautou"))
+        assertEquals(listOf("amelie_2001"), actorHits.map { it.dedupKey })
+
+        val dirHits = db.queryMedia(SuperFilterState(directorFilter = "100%"))
+        assertEquals(listOf("amelie_2001"), dirHits.map { it.dedupKey })
+
+        val onlineSubsHits = db.queryMedia(SuperFilterState(subtitleFilterMode = SubtitleFilterMode.ONLINE_AVAILABLE))
+        assertTrue("TMDB id alone must not satisfy ONLINE_AVAILABLE", onlineSubsHits.isEmpty())
+    }
+
+    @Test
+    fun testPerEpisodeProgressProfileLangAndSubtitleOffsetPersistence() {
+        val router = makeRouter()
+        val auth = "Bearer tok_test"
+        val pId = JSONObject(router.handle("GET", "/api/profiles", "", auth)).getString("activeProfileId")
+
+        val ep1 = com.streamvault.tv.data.SeriesEpisode("ep_1", "ser_1", 1, 1, "Pilot", "", 1800, "mkv", "", 100L)
+        val ep2 = com.streamvault.tv.data.SeriesEpisode("ep_2", "ser_1", 1, 2, "Second", "", 1800, "mkv", "", 200L)
+        val series = createTestMediaItem("ser_show", "Show", "TV-G", false).copy(
+            mediaType = com.streamvault.tv.data.MediaType.SERIES,
+            primaryStreamId = "ser_1"
+        )
+        db.upsertMediaBatch(listOf(series), markNewIfInserted = false)
+        db.saveSeriesEpisodes("ser_1", listOf(ep1, ep2))
+
+        val saveRes = JSONObject(router.handle(
+            "POST",
+            "/api/progress",
+            """{"dedupKey":"ser_show","episodeId":"ep_2","positionMs":45000,"durationMs":1800000}""",
+            auth
+        ))
+        assertTrue(saveRes.optBoolean("ok", false))
+        val det = JSONObject(router.handle("GET", "/api/detail?dedupKey=ser_show", "", auth))
+        val detItem = det.getJSONObject("item")
+        assertEquals("ep_2", detItem.optString("lastEpisodeId"))
+        assertEquals(45000L, detItem.getJSONObject("episodeProgress").getJSONObject("ep_2").getLong("resumePositionMs"))
+
+        // 92% marks watched
+        router.handle("POST", "/api/progress", """{"dedupKey":"ser_show","episodeId":"ep_2","positionMs":1660000,"durationMs":1800000}""", auth)
+        assertTrue(db.getEpisodeProgressMap(listOf("ep_2"), pId)["ep_2"]!!.isWatched)
+
+        // Per-profile audio/sub prefs & subtitle offset
+        router.handle("POST", "/api/profiles/update", """{"id":"$pId","preferredAudioLang":"ur","preferredSubLang":"en","subtitlesDisabled":false}""", auth)
+        assertEquals("ur", prefs.getProfilePreferredAudioLang(pId))
+        assertEquals("en", prefs.getProfilePreferredSubLang(pId))
+
+        prefs.setSubtitleOffsetMs("ser_show::ep_2", -1500L)
+        assertEquals(-1500L, prefs.getSubtitleOffsetMs("ser_show::ep_2"))
+        router.shutdown()
+    }
+
+    @Test
+    fun testPbkdf2PinUpgradeAndZeroHashLeakToUi() {
+        val router = makeRouter()
+        val auth = "Bearer tok_test"
+
+        // Simulate legacy SHA-256 hash stored on disk
+        val salt = prefs.getPinSalt()
+        val legacyHash = com.streamvault.tv.data.PinCrypto.hashPinLegacySha256("1234", salt)
+        assertTrue(prefs.restorePinHash(legacyHash, salt))
+        assertEquals(legacyHash, prefs.getPinHash())
+
+        // Verify once -> succeeds AND transparently upgrades hash to PBKDF2
+        assertTrue(prefs.verifyParentalPin("1234"))
+        val upgraded = prefs.getPinHash()!!
+        assertTrue("Hash must upgrade to pbkdf2:v1", upgraded.startsWith("pbkdf2:v1:100000:"))
+        assertTrue(prefs.verifyParentalPin("1234"))
+
+        // /api/parental-pin status/set_pin must never return pinHash or pinSalt to WebView
+        val st = JSONObject(router.handle("POST", "/api/parental-pin", """{"action":"status"}""", auth))
+        assertTrue(st.optBoolean("hasCustomPin", false))
+        assertFalse("UI must never receive pinHash", st.has("pinHash"))
+        assertFalse("UI must never receive pinSalt", st.has("pinSalt"))
+        router.shutdown()
     }
 
     // =========================================================================

@@ -1,0 +1,28 @@
+# Isolated v3 Test Backend configuration for StreamVault Cloud Sync.
+# Live production cloud-sync/wrangler.toml is intentionally left unchanged.
+#
+# Usage:
+#   1. Create a separate D1 database and R2 bucket for v3 testing:
+#        npx wrangler d1 create streamvault-db-test
+#        npx wrangler r2 bucket create streamvault-packs-test
+#   2. Put the test database_id below, apply schema & deploy from cloud-sync/:
+#        npx wrangler d1 execute streamvault-db-test --file=schema.sql -c wrangler.test.toml
+#        npx wrangler deploy -c wrangler.test.toml
+#   3. Build the TV APK pointing at the test Worker URL:
+#        ./gradlew assembleRelease -PcloudBase=https://streamvault-sync-test.<your-subdomain>.workers.dev
+
+name = "streamvault-sync-test"
+main = "src/worker.js"
+compatibility_date = "2024-04-01"
+
+[[d1_databases]]
+binding = "DB"
+database_name = "streamvault-db-test"
+database_id = "44503c13-62fe-4c0a-a6fc-1b6e9db36c49"
+
+[[r2_buckets]]
+binding = "PACKS"
+bucket_name = "streamvault-packs-test"
+
+[triggers]
+crons = ["0 3 * * *"]

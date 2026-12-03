@@ -1,5 +1,6 @@
 // Smart Universal Network Routing for Cloud and Native Standalone TV
-const CLOUD_SYNC_BASE = 'https://streamvault-sync.streamvault-app.workers.dev';
+function jsArg(v) { return escapeHtml(JSON.stringify(String(v == null ? '' : v))); }
+const CLOUD_SYNC_BASE = (window.AndroidApp && typeof window.AndroidApp.getCloudBaseUrl === 'function' && window.AndroidApp.getCloudBaseUrl()) || 'https://streamvault-sync.streamvault-app.workers.dev';
 
 window.__svApiSeq = 0;
 window.__svApiPending = {};
@@ -7,8 +8,10 @@ window.__svApiDone = function (id, res) { const f = window.__svApiPending[id]; i
 const _rawFetch = window.fetch.bind(window);
 window.fetch = function(input, init) {
   const token = localStorage.getItem('sv_auth_token') || '';
+  const urlStr = typeof input === 'string' ? input : ((input && input.url) || '');
+  const isTrustedApi = urlStr.startsWith('/api/') || urlStr.startsWith(CLOUD_SYNC_BASE);
   const headers = Object.assign({}, (init && init.headers) || {});
-  if (token && !headers['Authorization'] && !headers['authorization']) {
+  if (token && isTrustedApi && !headers['Authorization'] && !headers['authorization']) {
     headers['Authorization'] = 'Bearer ' + token;
   }
   const newInit = Object.assign({}, init, { headers });
@@ -363,7 +366,6 @@ async function validateSessionInBackground(token) {
       }
     }
   } catch (err) {
-    console.log('[Auth] Background validation offline, allowing cached session');
   }
 }
 
@@ -371,6 +373,7 @@ let tvPairingPollInterval = null;
 
 let welcomeCodeRetryTimer = null;
 let welcomeCodeLoading = false;
+let tvPairingDeviceSecret = '';
 
 async function loadWelcomePairingCode() {
   if (welcomeCodeLoading) return;
@@ -383,9 +386,11 @@ async function loadWelcomePairingCode() {
     const data = res && res.ok ? await res.json() : null;
     const code = data && data.success !== false && data.code ? String(data.code) : '';
     if (code) {
+      tvPairingDeviceSecret = data.deviceSecret ? String(data.deviceSecret) : '';
       if (codeDisplay) codeDisplay.innerText = code;
       if (qrImg) {
-        qrImg.src = svQrDataUrl('https://streamvault-sync.streamvault-app.workers.dev/link?code=' + code);
+        const pairUrl = data.pairingUrl ? String(data.pairingUrl) : (CLOUD_SYNC_BASE + '/link?code=' + code);
+        qrImg.src = svQrDataUrl(pairUrl);
         qrImg.style.visibility = 'visible';
       }
       startTvPairingPolling(code);
@@ -455,7 +460,8 @@ function startTvPairingPolling(code) {
     if (busy) return;
     busy = true;
     try {
-      const res = await fetch('/api/auth/poll-code?code=' + encodeURIComponent(code)).catch(() => null);
+      const secParam = tvPairingDeviceSecret ? ('&secret=' + encodeURIComponent(tvPairingDeviceSecret)) : '';
+      const res = await fetch('/api/auth/poll-code?code=' + encodeURIComponent(code) + secParam).catch(() => null);
       if (!res || !res.ok) return;
       const data = await res.json();
       if (data.status === 'expired') { refreshWelcomePairingCode(); return; }
@@ -463,10 +469,12 @@ function startTvPairingPolling(code) {
         stopTvPairingPolling();
         let exData = null;
         try {
+          const exBody = { code, exchangeToken: data.exchangeToken };
+          if (tvPairingDeviceSecret) exBody.deviceSecret = tvPairingDeviceSecret;
           const exRes = await fetch('/api/auth/pair-exchange', {
             method: 'POST',
             headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({ code, exchangeToken: data.exchangeToken })
+            body: JSON.stringify(exBody)
           });
           exData = exRes && exRes.ok ? await exRes.json() : null;
         } catch (_) {}
@@ -483,11 +491,11 @@ function startTvPairingPolling(code) {
 // so pass { currentPin } for a change; leave it empty for the very first PIN.
 function syncPinToCloud(nativeResult, proof) {
   const token = getStoredAuthToken();
-  if (!token || !nativeResult || !nativeResult.pinHash || !nativeResult.pinSalt) return;
-  fetch(CLOUD_SYNC_BASE + '/api/account/pin', {
+  if (!token || !nativeResult || !nativeResult.success) return;
+  fetch('/api/parental-pin', {
     method: 'POST',
-    headers: { 'Content-Type': 'application/json', 'Authorization': 'Bearer ' + token },
-    body: JSON.stringify(Object.assign({ pinHash: nativeResult.pinHash, pinSalt: nativeResult.pinSalt }, proof || {}))
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(Object.assign({ action: 'sync_cloud' }, proof || {}))
   }).catch(() => {});
 }
 
@@ -501,17 +509,20 @@ async function handleSuccessfulAuth(data) {
   };
   localStorage.setItem('streamvault_account', JSON.stringify(accountObj));
 
-  if (data.pinHash) {
+  await syncSessionToNative(data.token);
+
+  if (data.hasPin || data.pinHash) {
     try {
+      const restoreBody = data.pinHash
+        ? { action: 'restore', pinHash: data.pinHash, pinSalt: data.pinSalt || '' }
+        : { action: 'restore_from_cloud' };
       await fetch('/api/parental-pin', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ action: 'restore', pinHash: data.pinHash, pinSalt: data.pinSalt || '' })
+        body: JSON.stringify(restoreBody)
       }).catch(() => {});
     } catch (_) {}
   }
-
-  await syncSessionToNative(data.token);
   closeCloudAuthModal();
   hideWelcomeScreen();
   showToast('✓ Welcome back! Cloud sync active.');
@@ -552,8 +563,8 @@ function showProfilePicker(profiles, onSelect) {
     card.onclick = () => {
       const pid = card.getAttribute('data-profile-id');
       const chosen = profiles.find(p => p.id === pid) || profiles[0];
-      overlay.style.display = 'none';
-      if (onSelect) onSelect(chosen);
+      if (onSelect) onSelect(chosen, overlay);
+      else overlay.style.display = 'none';
     };
   });
 
@@ -563,16 +574,32 @@ function showProfilePicker(profiles, onSelect) {
   }, 60);
 }
 
-async function activateProfileAndEnterApp(profile) {
-  currentActiveProfile = { ...profile };
-  window.currentActiveProfile = currentActiveProfile;
+async function activateProfileAndEnterApp(profile, pickerOverlay = null, pin = '') {
   try {
-    await fetch('/api/profiles/switch', {
+    const res = await fetch('/api/profiles/switch', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ id: profile.id })
+      body: JSON.stringify({ id: profile.id, pin })
     });
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok || data.ok === false || data.success === false) {
+      if ((data.requirePin || data.requireSetPin) && !pin) {
+        openParentalPinModal({
+          action: 'verify',
+          title: 'Leave Kids Mode',
+          subtitle: 'Enter Master PIN to switch to another profile',
+          onComplete: (verifiedPin) => activateProfileAndEnterApp(profile, pickerOverlay, verifiedPin)
+        });
+      } else {
+        showToast(data.error || 'Could not switch profile');
+      }
+      return;
+    }
   } catch (_) {}
+  const ov = pickerOverlay || document.getElementById('profilePickerOverlay');
+  if (ov) ov.style.display = 'none';
+  currentActiveProfile = { ...profile };
+  window.currentActiveProfile = currentActiveProfile;
   sessionStorage.setItem('sv_session_profile_active', 'true');
   localStorage.setItem('sv_last_profile_id', profile.id);
   if (profile.theme) applyProfileTheme(profile.theme);
@@ -635,8 +662,8 @@ async function checkAuthAndRoute() {
   const isProfileActiveThisSession = sessionStorage.getItem('sv_session_profile_active') === 'true';
   if (profilesList.length > 1 && !isProfileActiveThisSession) {
     setupKeyboardNavigation();   // the picker must answer the remote too (it used to appear before this was registered)
-    showProfilePicker(profilesList, async (selectedProfile) => {
-      await activateProfileAndEnterApp(selectedProfile);
+    showProfilePicker(profilesList, async (selectedProfile, overlay) => {
+      await activateProfileAndEnterApp(selectedProfile, overlay);
     });
     return true;
   }
@@ -667,12 +694,15 @@ async function init() {
 let latestData = null;
 let latestPanel = 'MOVIES';
 
-async function loadLatest(vp, focusFirst = false) {
+async function loadLatest(vp, focusFirst = false, navSeq = undefined) {
   vp.innerHTML = '<div style="padding:40px;color:var(--muted);">Loading...</div>';
   try {
     const res = await fetch('/api/latest');
-    latestData = await res.json();
+    const parsed = await res.json();
+    if ((navSeq !== undefined && navSeq !== navLoadSeq) || currentTab !== 'LATEST') return;
+    latestData = parsed;
   } catch (err) {
+    if ((navSeq !== undefined && navSeq !== navLoadSeq) || currentTab !== 'LATEST') return;
     vp.innerHTML = `<div style="padding:40px;color:#EF4444;">Could not load the latest titles: ${escapeHtml(err.message)}</div>`;
     return;
   }
@@ -695,7 +725,7 @@ function latestLiveCards(items) {
             </div>
           </div>
         </div>
-        <button tabindex="0" class="btn btn-primary tv-focusable" style="padding:7px 14px;font-size:12px;" onclick="startLivePlayback('${ch.streamId}', '${escapeHtml(ch.name)}')">Watch</button>
+        <button tabindex="0" class="btn btn-primary tv-focusable" style="padding:7px 14px;font-size:12px;" onclick="startLivePlayback(${jsArg(ch.streamId)}, ${jsArg(ch.name)})">Watch</button>
       </div>`).join('')}</div>`;
 }
 
@@ -713,7 +743,7 @@ function renderLatest(vp, focusFirst = false) {
   if ((latestPanel === 'ADULT' || latestPanel === 'EXTRAS') && !groups[latestPanel]) latestPanel = 'MOVIES';
   const mk = (id, label, n) => {
     const on = latestPanel === id;
-    return `<button tabindex="0" id="latestPanel${id}" class="filter-pill-btn tv-focusable ${on ? 'active' : ''}" style="flex-shrink:0;${on ? 'background:rgba(var(--theme-accent-rgb),0.35);border-color:var(--theme-accent);color:#fff;' : ''}" onclick="selectLatestPanel('${id}')">${label} (${n})</button>`;
+    return `<button tabindex="0" id="latestPanel${id}" class="filter-pill-btn tv-focusable ${on ? 'active' : ''}" style="flex-shrink:0;${on ? 'background:rgba(var(--theme-accent-rgb),0.35);border-color:var(--theme-accent);color:#fff;' : ''}" onclick="selectLatestPanel(${jsArg(id)})">${label} (${n})</button>`;
   };
   const empty = '<div style="padding:40px;color:var(--muted);text-align:center;">Nothing new yet. New titles appear here for 14 days.</div>';
   const cards = (arr) => `<div class="results-grid" id="filterResultsGrid">${arr.map((m) => renderPosterCard(m)).join('')}</div>`;
@@ -802,7 +832,7 @@ async function lockVault(target, quiet = false) {
 
 function vaultPanelBarHtml(tab) {
   const cur = vaultPanelState[tab];
-  const mk = (id, label) => `<button tabindex="0" id="vaultPanel${id}" class="filter-pill-btn tv-focusable ${cur === id ? 'active' : ''}" style="flex-shrink:0;${cur === id ? 'background:rgba(var(--theme-accent-rgb),0.35);border-color:var(--theme-accent);color:#fff;' : ''}" onclick="selectVaultPanel('${id}')">${label}</button>`;
+  const mk = (id, label) => `<button tabindex="0" id="vaultPanel${id}" class="filter-pill-btn tv-focusable ${cur === id ? 'active' : ''}" style="flex-shrink:0;${cur === id ? 'background:rgba(var(--theme-accent-rgb),0.35);border-color:var(--theme-accent);color:#fff;' : ''}" onclick="selectVaultPanel(${jsArg(id)})">${label}</button>`;
   return `<div id="vaultPanelBar" class="filter-pill-row" style="margin:0 0 10px 0;gap:8px;">${mk('MOVIES', 'Movies')}${mk('SERIES', 'Series')}${mk('LIVE', 'Live TV')}</div>`;
 }
 
@@ -902,7 +932,7 @@ function renderSidebar(lockedToPlaylist = false) {
       <div tabindex="${isLocked ? '-1' : '0'}" class="nav-btn tv-focusable ${currentTab === item.id ? 'active' : ''}"
            data-tab="${item.id}"
            ${disabledAttr}
-           onclick="navigateToTab('${item.id}')"
+           onclick="navigateToTab(${jsArg(item.id)})"
            onfocus="playNavSound()"
            title="${item.label}">
         <div class="nav-icon">${item.svg}</div>

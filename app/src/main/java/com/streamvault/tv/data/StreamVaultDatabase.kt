@@ -17,9 +17,12 @@ import java.util.Locale
 class StreamVaultDatabase(context: Context) :
     SQLiteOpenHelper(context, DB_NAME, null, DB_VERSION) {
 
+    private val appContext = context.applicationContext
+
     companion object {
         private const val DB_NAME = "streamvault_tv.db"
-        private const val DB_VERSION = 3
+        private const val DB_VERSION = 5
+        internal const val SCHEMA_VERSION = 5
 
         @Volatile
         private var INSTANCE: StreamVaultDatabase? = null
@@ -30,13 +33,31 @@ class StreamVaultDatabase(context: Context) :
             }
         }
 
-        fun checkIsAdult(cleanTitle: String, rawTitle: String, categoryName: String, genresText: String): Boolean {
+        private val ADULT_STRONG_REGEX = Regex(
+            """(?<![a-z0-9])(?:xxx|porn|porno|erotic|erotica|nsfw|brazzers|playboy|hustler|penthouse|bangbros|team\s*skeet|redhat|xvideos|xnxx|onlyfans|hentai)(?![a-z0-9])|(?<![a-z0-9])18\+(?![a-z0-9])"""
+        )
+        private val YOUNG_ADULT_REGEX = Regex("""\byoung\s+adult\b""")
+        private val ADULT_WORD_REGEX = Regex("""\badult\b""")
+        private val NAUGHTY_WORD_REGEX = Regex("""\bnaughty\b""")
+        private val ADULT_CAT_HINT_REGEX = Regex("""(?<![a-z0-9])(?:xxx|18\+|adult|porn|erotic|nsfw)(?![a-z0-9])""")
+
+        fun checkIsAdult(
+            cleanTitle: String,
+            rawTitle: String,
+            categoryName: String,
+            genresText: String,
+            tmdbAdult: Boolean = false,
+            imdbIsAdult: Boolean = false
+        ): Boolean {
+            if (tmdbAdult || imdbIsAdult) return true
             val text = "$cleanTitle $rawTitle $categoryName $genresText".lowercase(Locale.ROOT)
-            val tokens = listOf(
-                "xxx", "18+", "adult", "porn", "erotic", "nsfw", "redhat", "team skeet",
-                "brazzers", "playboy", "hustler", "penthouse", "bangbros", "naughty"
-            )
-            return tokens.any { text.contains(it) }
+            if (ADULT_STRONG_REGEX.containsMatchIn(text)) return true
+            val withoutYoungAdult = YOUNG_ADULT_REGEX.replace(text, " ")
+            if (ADULT_WORD_REGEX.containsMatchIn(withoutYoungAdult)) return true
+            if (NAUGHTY_WORD_REGEX.containsMatchIn(text) && ADULT_CAT_HINT_REGEX.containsMatchIn(categoryName.lowercase(Locale.ROOT))) {
+                return true
+            }
+            return false
         }
 
         // "Extras": content that is not mainstream movies or shows (naats, dance, stage drama clips,
@@ -68,6 +89,22 @@ class StreamVaultDatabase(context: Context) :
     override fun onConfigure(db: SQLiteDatabase) {
         super.onConfigure(db)
         db.enableWriteAheadLogging()
+        runCatching { db.rawQuery("PRAGMA busy_timeout = 5000", null).use { it.moveToFirst() } }
+        runCatching { db.rawQuery("PRAGMA synchronous = NORMAL", null).use { it.moveToFirst() } }
+    }
+
+    internal fun backupDatabaseFile(reason: String = "pre_migration"): java.io.File? {
+        return runCatching {
+            val dbFile = appContext.getDatabasePath(DB_NAME)
+            if (!dbFile.exists() || dbFile.length() <= 0L) return null
+            val dir = java.io.File(appContext.filesDir, "db_backups")
+            if (!dir.exists()) dir.mkdirs()
+            val backup = java.io.File(dir, "$DB_NAME.$reason.${System.currentTimeMillis()}.bak")
+            dbFile.copyTo(backup, overwrite = true)
+            val old = dir.listFiles()?.sortedByDescending { it.lastModified() } ?: emptyList()
+            old.drop(3).forEach { runCatching { it.delete() } }
+            backup
+        }.getOrNull()
     }
 
     override fun onOpen(db: SQLiteDatabase) {
@@ -79,6 +116,17 @@ class StreamVaultDatabase(context: Context) :
     fun refreshStatistics() { try { writableDatabase.execSQL("ANALYZE") } catch (_: Exception) {} }
 
     fun ensureSchemaUpdated(db: SQLiteDatabase) {
+        runCatching {
+            db.execSQL("CREATE TABLE IF NOT EXISTS app_flags (k TEXT PRIMARY KEY, v TEXT)")
+            val hasMediaTable = db.rawQuery("SELECT 1 FROM sqlite_master WHERE type='table' AND name='media_items'", null).use { it.moveToFirst() }
+            val hasMediaRows = hasMediaTable && db.rawQuery("SELECT 1 FROM media_items LIMIT 1", null).use { it.moveToFirst() }
+            val curVer = db.rawQuery("SELECT v FROM app_flags WHERE k = 'schema_version'", null).use {
+                if (it.moveToFirst()) it.getString(0).toIntOrNull() ?: 0 else 0
+            }
+            if (hasMediaRows && curVer < SCHEMA_VERSION) {
+                backupDatabaseFile("pre_v$SCHEMA_VERSION")
+            }
+        }
         try { db.execSQL("ALTER TABLE media_items ADD COLUMN is_adult INTEGER DEFAULT 0") } catch (_: Exception) {}
         try { db.execSQL("ALTER TABLE media_items ADD COLUMN is_extra INTEGER DEFAULT 0") } catch (_: Exception) {}
         try { db.execSQL("ALTER TABLE live_channels ADD COLUMN added_timestamp INTEGER DEFAULT 0") } catch (_: Exception) {}
@@ -98,6 +146,7 @@ class StreamVaultDatabase(context: Context) :
         try { db.execSQL("ALTER TABLE media_items ADD COLUMN sort_score REAL DEFAULT 0") } catch (_: Exception) {}
         try { db.execSQL("ALTER TABLE media_items ADD COLUMN kids_ok INTEGER DEFAULT 0") } catch (_: Exception) {}
         try { db.execSQL("ALTER TABLE media_items ADD COLUMN pack_applied INTEGER DEFAULT 0") } catch (_: Exception) {}
+        try { db.execSQL("ALTER TABLE media_items ADD COLUMN enrichment_confidence INTEGER DEFAULT 0") } catch (_: Exception) {}
         // Listings that were folded into another title (same TMDB id): a later provider refresh sends them again and must land on the same card
         try { db.execSQL("CREATE TABLE IF NOT EXISTS dedup_alias (alias_key TEXT PRIMARY KEY, target_key TEXT NOT NULL, note TEXT, merged_at INTEGER)") } catch (_: Exception) {}
         // Indexes that made every search pick the wrong plan (they only say "extra or not" etc.) or slowed every write are removed
@@ -168,6 +217,57 @@ class StreamVaultDatabase(context: Context) :
             """.trimIndent()
         )
         db.execSQL("CREATE INDEX IF NOT EXISTS idx_plf_prof ON profile_live_favorites(profile_id)")
+
+        db.execSQL(
+            """
+            CREATE TABLE IF NOT EXISTS media_versions (
+                dedup_key TEXT NOT NULL,
+                stream_id TEXT NOT NULL,
+                raw_title TEXT DEFAULT '',
+                language_tag TEXT DEFAULT '',
+                quality_tag TEXT DEFAULT '',
+                subtitle_tag TEXT DEFAULT '',
+                container_ext TEXT DEFAULT 'mp4',
+                category_id TEXT DEFAULT '',
+                category_name TEXT DEFAULT '',
+                added_timestamp INTEGER DEFAULT 0,
+                file_size_bytes INTEGER DEFAULT 0,
+                bitrate_kbps INTEGER DEFAULT 0,
+                quality_score INTEGER DEFAULT 0,
+                probed_at INTEGER DEFAULT 0,
+                PRIMARY KEY (dedup_key, stream_id)
+            )
+            """.trimIndent()
+        )
+        db.execSQL("CREATE INDEX IF NOT EXISTS idx_mv_stream ON media_versions(stream_id)")
+        db.execSQL("CREATE INDEX IF NOT EXISTS idx_mv_key_score ON media_versions(dedup_key, quality_score DESC)")
+
+        db.execSQL(
+            """
+            CREATE TABLE IF NOT EXISTS kids_parent_allowlist (
+                dedup_key TEXT PRIMARY KEY,
+                added_at INTEGER NOT NULL
+            )
+            """.trimIndent()
+        )
+        try { db.execSQL("CREATE INDEX IF NOT EXISTS idx_media_type_added ON media_items(media_type, added_timestamp DESC)") } catch (_: Exception) {}
+        try { db.execSQL("CREATE INDEX IF NOT EXISTS idx_media_primary_stream ON media_items(primary_stream_id)") } catch (_: Exception) {}
+        try { db.execSQL("CREATE INDEX IF NOT EXISTS idx_live_added ON live_channels(added_timestamp DESC)") } catch (_: Exception) {}
+        runCatching {
+            db.execSQL("CREATE VIRTUAL TABLE IF NOT EXISTS media_fts USING fts4(dedup_key, search_text)")
+            val backfilled = db.rawQuery("SELECT 1 FROM app_flags WHERE k = 'fts_backfill_v1'", null).use { it.moveToFirst() }
+            if (!backfilled) {
+                val hasItems = db.rawQuery("SELECT 1 FROM media_items LIMIT 1", null).use { it.moveToFirst() }
+                if (hasItems) {
+                    db.execSQL("DELETE FROM media_fts")
+                    db.execSQL("INSERT INTO media_fts(dedup_key, search_text) SELECT dedup_key, search_blob FROM media_items")
+                }
+                db.execSQL("INSERT OR REPLACE INTO app_flags (k, v) VALUES ('fts_backfill_v1', '1')")
+            }
+        }
+        runCatching {
+            db.execSQL("INSERT OR REPLACE INTO app_flags (k, v) VALUES ('schema_version', '$SCHEMA_VERSION')")
+        }
     }
 
     override fun onCreate(db: SQLiteDatabase) {
@@ -195,7 +295,7 @@ class StreamVaultDatabase(context: Context) :
                 quality_badges TEXT DEFAULT '',
                 has_embedded_subtitles INTEGER DEFAULT 0,
                 embedded_sub_langs TEXT DEFAULT '',
-                has_online_subtitles INTEGER DEFAULT 1,
+                has_online_subtitles INTEGER DEFAULT 0,
                 embedded_audio_langs TEXT DEFAULT '',
                 category_id TEXT DEFAULT '',
                 category_name TEXT DEFAULT '',
@@ -214,7 +314,8 @@ class StreamVaultDatabase(context: Context) :
                 rating_source TEXT DEFAULT '',
                 sort_score REAL DEFAULT 0,
                 kids_ok INTEGER DEFAULT 0,
-                pack_applied INTEGER DEFAULT 0
+                pack_applied INTEGER DEFAULT 0,
+                enrichment_confidence INTEGER DEFAULT 0
             )
             """.trimIndent()
         )
@@ -288,6 +389,9 @@ class StreamVaultDatabase(context: Context) :
     }
 
     override fun onUpgrade(db: SQLiteDatabase, oldVersion: Int, newVersion: Int) {
+        if (oldVersion < newVersion) {
+            backupDatabaseFile("pre_v${newVersion}_from_${oldVersion}")
+        }
         ensureSchemaUpdated(db)
     }
 
@@ -481,7 +585,7 @@ class StreamVaultDatabase(context: Context) :
                     put("versions_json", versionsJson)
                     put("search_blob", searchBlob)
                     put("is_adult", if (isAdult) 1 else 0)
-                    put("is_extra", if (!isAdult && checkIsExtra(item.categoryName)) 1 else 0)
+                    put("is_extra", if (!isAdult && (item.isExtra || checkIsExtra(item.categoryName))) 1 else 0)
                     put("certification", finalCert)
                     // Pack decisions survive a re-sync; titles the pack has not seen use their own age rating
                     put("rating_source", existingRatingSource)
@@ -491,6 +595,15 @@ class StreamVaultDatabase(context: Context) :
                 }
 
                 db.insertWithOnConflict("media_items", null, cv, SQLiteDatabase.CONFLICT_REPLACE)
+                val syncedVersions = runCatching {
+                    val arr = JSONArray(versionsJson)
+                    (0 until arr.length()).map { i -> StreamVersion.fromJson(arr.getJSONObject(i)) }
+                }.getOrDefault(item.versions)
+                syncMediaVersions(db, item.dedupKey, syncedVersions, finalRuntime)
+                runCatching {
+                    db.delete("media_fts", "dedup_key = ?", arrayOf(item.dedupKey))
+                    db.execSQL("INSERT INTO media_fts(dedup_key, search_text) VALUES (?, ?)", arrayOf(item.dedupKey, searchBlob))
+                }
             }
             db.setTransactionSuccessful()
         } finally {
@@ -568,7 +681,10 @@ class StreamVaultDatabase(context: Context) :
                 val cv = ContentValues().apply { put("versions_json", json); put("primary_stream_id", primary) }
                 db.update("media_items", cv, "dedup_key = ?", arrayOf(key))
             }
-            for (key in deleteKeys) db.delete("media_items", "dedup_key = ?", arrayOf(key))
+            for (key in deleteKeys) {
+                db.delete("media_items", "dedup_key = ?", arrayOf(key))
+                runCatching { db.delete("media_fts", "dedup_key = ?", arrayOf(key)) }
+            }
             for (id in deleteSeriesIds) db.delete("series_episodes", "series_id = ?", arrayOf(id))
             db.setTransactionSuccessful()
         } finally {
@@ -604,33 +720,199 @@ class StreamVaultDatabase(context: Context) :
         }
     }
 
+    internal fun syncMediaVersions(
+        db: SQLiteDatabase,
+        dedupKey: String,
+        versions: List<StreamVersion>,
+        runtimeMins: Int = 0
+    ) {
+        if (dedupKey.isBlank() || versions.isEmpty()) return
+        runCatching {
+            val cachedSizes = HashMap<String, Long>()
+            val cachedProbedAt = HashMap<String, Long>()
+            db.rawQuery(
+                "SELECT stream_id, file_size_bytes, probed_at FROM media_versions WHERE dedup_key = ?",
+                arrayOf(dedupKey)
+            ).use { c ->
+                while (c.moveToNext()) {
+                    val sid = c.getString(0) ?: continue
+                    cachedSizes[sid] = c.getLong(1)
+                    cachedProbedAt[sid] = c.getLong(2)
+                }
+            }
+            val keepIds = versions.map { it.streamId }.toSet()
+            for (oldId in cachedSizes.keys) {
+                if (oldId !in keepIds) {
+                    db.delete("media_versions", "dedup_key = ? AND stream_id = ?", arrayOf(dedupKey, oldId))
+                }
+            }
+            for (v in versions) {
+                val sz = cachedSizes[v.streamId] ?: 0L
+                val pat = cachedProbedAt[v.streamId] ?: 0L
+                val cv = ContentValues().apply {
+                    put("dedup_key", dedupKey)
+                    put("stream_id", v.streamId)
+                    put("raw_title", v.rawTitle)
+                    put("language_tag", v.languageTag)
+                    put("quality_tag", v.qualityTag)
+                    put("subtitle_tag", v.subtitleTag)
+                    put("container_ext", v.containerExtension)
+                    put("category_id", v.categoryId)
+                    put("category_name", v.categoryName)
+                    put("added_timestamp", v.addedTimestamp)
+                    put("file_size_bytes", sz)
+                    put("bitrate_kbps", PrintRanker.bitrateKbps(sz, runtimeMins))
+                    put("quality_score", PrintRanker.scoreVersion(v, sz, runtimeMins))
+                    put("probed_at", pat)
+                }
+                db.insertWithOnConflict("media_versions", null, cv, SQLiteDatabase.CONFLICT_REPLACE)
+            }
+        }
+    }
+
+    fun getCachedProbeSizes(dedupKey: String, maxAgeMs: Long = 7L * 24L * 3600L * 1000L): Map<String, Long> {
+        val canonical = resolveCanonicalKey(dedupKey)
+        val out = HashMap<String, Long>()
+        val cutoff = System.currentTimeMillis() - maxAgeMs
+        runCatching {
+            readableDatabase.rawQuery(
+                "SELECT stream_id, file_size_bytes FROM media_versions WHERE dedup_key = ? AND file_size_bytes > 0 AND probed_at >= ?",
+                arrayOf(canonical, cutoff.toString())
+            ).use { c ->
+                while (c.moveToNext()) out[c.getString(0)] = c.getLong(1)
+            }
+        }
+        return out
+    }
+
+    fun saveProbeSize(dedupKey: String, streamId: String, sizeBytes: Long, bitrateKbps: Int, qualityScore: Int) {
+        if (dedupKey.isBlank() || streamId.isBlank() || sizeBytes <= 0L) return
+        val canonical = resolveCanonicalKey(dedupKey)
+        runCatching {
+            val cv = ContentValues().apply {
+                put("file_size_bytes", sizeBytes)
+                put("bitrate_kbps", bitrateKbps)
+                put("quality_score", qualityScore)
+                put("probed_at", System.currentTimeMillis())
+            }
+            val updated = writableDatabase.update("media_versions", cv, "dedup_key = ? AND stream_id = ?", arrayOf(canonical, streamId))
+            if (updated == 0) {
+                cv.put("dedup_key", canonical)
+                cv.put("stream_id", streamId)
+                writableDatabase.insertWithOnConflict("media_versions", null, cv, SQLiteDatabase.CONFLICT_REPLACE)
+            }
+        }
+    }
+
+    private fun migrateCardStateInTx(db: SQLiteDatabase, fromKey: String, toKey: String, now: Long) {
+        if (fromKey == toKey) return
+        // Merge per-profile watchlist, watched, resume, duration, rating into canonical card
+        val mergedRows = ArrayList<ContentValues>()
+        runCatching {
+            db.rawQuery(
+                """
+                SELECT profile_id, in_watchlist, is_watched, resume_position_ms, duration_ms, user_rating, updated_at
+                FROM profile_media_state WHERE dedup_key = ?
+                """.trimIndent(),
+                arrayOf(fromKey)
+            ).use { src ->
+                while (src.moveToNext()) {
+                    val pid = src.getString(0) ?: continue
+                    var wl = src.getInt(1)
+                    var watched = src.getInt(2)
+                    var resume = src.getLong(3)
+                    var dur = src.getLong(4)
+                    var ur = src.getDouble(5)
+                    var upd = src.getLong(6)
+                    db.rawQuery(
+                        """
+                        SELECT in_watchlist, is_watched, resume_position_ms, duration_ms, user_rating, updated_at
+                        FROM profile_media_state WHERE profile_id = ? AND dedup_key = ?
+                        """.trimIndent(),
+                        arrayOf(pid, toKey)
+                    ).use { dst ->
+                        if (dst.moveToFirst()) {
+                            wl = maxOf(wl, dst.getInt(0))
+                            watched = maxOf(watched, dst.getInt(1))
+                            resume = maxOf(resume, dst.getLong(2))
+                            dur = maxOf(dur, dst.getLong(3))
+                            if (dst.getDouble(4) > 0.0) ur = maxOf(ur, dst.getDouble(4))
+                            upd = maxOf(upd, dst.getLong(5))
+                        }
+                    }
+                    mergedRows.add(ContentValues().apply {
+                        put("profile_id", pid)
+                        put("dedup_key", toKey)
+                        put("in_watchlist", wl)
+                        put("is_watched", watched)
+                        put("resume_position_ms", resume)
+                        put("duration_ms", dur)
+                        put("user_rating", ur)
+                        put("updated_at", maxOf(upd, now))
+                    })
+                }
+            }
+            for (rowCv in mergedRows) {
+                db.insertWithOnConflict("profile_media_state", null, rowCv, SQLiteDatabase.CONFLICT_REPLACE)
+            }
+            db.delete("profile_media_state", "dedup_key = ?", arrayOf(fromKey))
+        }
+        // Preserve parent Kids allowlist override
+        runCatching {
+            val allowed = db.rawQuery("SELECT 1 FROM kids_parent_allowlist WHERE dedup_key = ? LIMIT 1", arrayOf(fromKey)).use { it.moveToFirst() }
+            if (allowed) {
+                val acv = ContentValues().apply { put("dedup_key", toKey); put("added_at", now) }
+                db.insertWithOnConflict("kids_parent_allowlist", null, acv, SQLiteDatabase.CONFLICT_IGNORE)
+                db.delete("kids_parent_allowlist", "dedup_key = ?", arrayOf(fromKey))
+            }
+        }
+        // Migrate probed stream versions & rewrite transitive alias pointers
+        runCatching {
+            db.execSQL("INSERT OR IGNORE INTO media_versions SELECT ?, stream_id, raw_title, language_tag, quality_tag, subtitle_tag, container_ext, category_id, category_name, added_timestamp, file_size_bytes, bitrate_kbps, quality_score, probed_at FROM media_versions WHERE dedup_key = ?", arrayOf(toKey, fromKey))
+            db.delete("media_versions", "dedup_key = ?", arrayOf(fromKey))
+            db.execSQL("UPDATE dedup_alias SET target_key = ? WHERE target_key = ?", arrayOf(toKey, fromKey))
+            db.delete("media_fts", "dedup_key = ?", arrayOf(fromKey))
+        }
+    }
+
     /**
      * The same title listed once WITH a TMDB id and once WITHOUT one gets two different keys:
-     * fold the loose copy into the TMDB one (their versions are merged). Done after the chunked import.
+     * fold the loose copy into the TMDB one (their versions and profile state are merged).
      */
     fun foldLooseDuplicates(type: MediaType): Int {
         val db = writableDatabase
         val titleKeyToTmdbKey = HashMap<String, String>()
-        db.rawQuery("SELECT dedup_key, raw_title, category_name FROM media_items WHERE media_type = ? AND dedup_key LIKE 'tmdb:%'", arrayOf(type.name)).use { c ->
+        db.rawQuery(
+            "SELECT dedup_key, clean_title, raw_title, year, category_name FROM media_items WHERE media_type = ? AND (dedup_key LIKE 'tmdb:%' OR dedup_key LIKE '%:tmdb:%')",
+            arrayOf(type.name)
+        ).use { c ->
             while (c.moveToNext()) {
                 val key = c.getString(0) ?: continue
-                val raw = c.getString(1) ?: ""
-                val cat = c.getString(2) ?: ""
-                if (raw.isBlank()) continue
-                titleKeyToTmdbKey[TitleParser.parse(raw, cat).dedupKey] = key
+                val clean = c.getString(1) ?: ""
+                val raw = c.getString(2) ?: ""
+                val yr = c.getInt(3)
+                val cat = c.getString(4) ?: ""
+                if (raw.isBlank() && clean.isBlank()) continue
+                val parsed = TitleParser.parse(raw.ifBlank { clean }, cat)
+                titleKeyToTmdbKey[parsed.dedupKey] = key
+                titleKeyToTmdbKey[TitleParser.buildStableDedupKey(type, parsed.cleanTitle.ifBlank { clean }, if (yr > 0) yr else parsed.year, 0)] = key
             }
         }
         if (titleKeyToTmdbKey.isEmpty()) return 0
         val pairs = ArrayList<Pair<String, String>>() // loose key -> tmdb key
-        db.rawQuery("SELECT dedup_key FROM media_items WHERE media_type = ? AND dedup_key NOT LIKE 'tmdb:%'", arrayOf(type.name)).use { c ->
+        db.rawQuery(
+            "SELECT dedup_key FROM media_items WHERE media_type = ? AND dedup_key NOT LIKE 'tmdb:%' AND dedup_key NOT LIKE '%:tmdb:%'",
+            arrayOf(type.name)
+        ).use { c ->
             while (c.moveToNext()) {
                 val key = c.getString(0) ?: continue
                 val target = titleKeyToTmdbKey[key] ?: continue
-                pairs.add(Pair(key, target))
+                if (target != key) pairs.add(Pair(key, target))
             }
         }
         if (pairs.isEmpty()) return 0
         var folded = 0
+        val now = System.currentTimeMillis()
         db.beginTransactionNonExclusive()
         try {
             for ((loose, target) in pairs) {
@@ -649,8 +931,14 @@ class StreamVaultDatabase(context: Context) :
                     val arr = JSONArray(looseVersions)
                     for (i in 0 until arr.length()) incoming.add(StreamVersion.fromJson(arr.getJSONObject(i)))
                 }
-                val cv = ContentValues().apply { put("versions_json", mergeVersionsJson(targetVersions, incoming)) }
+                val mergedJson = mergeVersionsJson(targetVersions, incoming)
+                val cv = ContentValues().apply { put("versions_json", mergedJson) }
                 db.update("media_items", cv, "dedup_key = ?", arrayOf(target))
+                migrateCardStateInTx(db, loose, target, now)
+                val acv = ContentValues().apply {
+                    put("alias_key", loose); put("target_key", target); put("note", "loose -> $target".take(160)); put("merged_at", now)
+                }
+                db.insertWithOnConflict("dedup_alias", null, acv, SQLiteDatabase.CONFLICT_REPLACE)
                 db.delete("media_items", "dedup_key = ?", arrayOf(loose))
                 folded++
             }
@@ -662,9 +950,42 @@ class StreamVaultDatabase(context: Context) :
     }
 
     private fun loadAliasMap(db: SQLiteDatabase): Map<String, String> {
-        val m = HashMap<String, String>()
-        try { db.rawQuery("SELECT alias_key, target_key FROM dedup_alias", null).use { while (it.moveToNext()) m[it.getString(0)] = it.getString(1) } } catch (_: Exception) {}
-        return m
+        val raw = HashMap<String, String>()
+        try { db.rawQuery("SELECT alias_key, target_key FROM dedup_alias", null).use { while (it.moveToNext()) raw[it.getString(0)] = it.getString(1) } } catch (_: Exception) {}
+        if (raw.isEmpty()) return raw
+        val resolved = HashMap<String, String>(raw.size)
+        for (k in raw.keys) {
+            var cur = raw[k] ?: continue
+            var hops = 0
+            val seen = HashSet<String>()
+            while (cur in raw && cur !in seen && hops < 8) {
+                seen.add(cur)
+                cur = raw[cur] ?: break
+                hops++
+            }
+            resolved[k] = cur
+        }
+        return resolved
+    }
+
+    fun resolveCanonicalKey(dedupKey: String, maxHops: Int = 8): String {
+        if (dedupKey.isBlank()) return dedupKey
+        var cur = dedupKey
+        val visited = HashSet<String>()
+        var hops = 0
+        runCatching {
+            val db = readableDatabase
+            while (hops < maxHops && cur !in visited) {
+                visited.add(cur)
+                val next = db.rawQuery("SELECT target_key FROM dedup_alias WHERE alias_key = ? LIMIT 1", arrayOf(cur)).use { c ->
+                    if (c.moveToFirst()) c.getString(0) else null
+                } ?: break
+                if (next == cur || next.isBlank()) break
+                cur = next
+                hops++
+            }
+        }
+        return cur
     }
 
     /**
@@ -735,6 +1056,7 @@ class StreamVaultDatabase(context: Context) :
                     }
                     targetVersions = mergeVersionsJson(targetVersions, incoming)
                     resume = maxOf(resume, o.resume); watched = maxOf(watched, o.watched); wl = maxOf(wl, o.wl)
+                    migrateCardStateInTx(db, o.key, target.key, now)
                     val cv = ContentValues().apply {
                         put("alias_key", o.key); put("target_key", target.key)
                         put("note", "${o.title} -> ${target.title} (tmdb ${target.tmdb})".take(160)); put("merged_at", now)
@@ -744,10 +1066,19 @@ class StreamVaultDatabase(context: Context) :
                     folded++; mergedAny = true
                 }
                 if (mergedAny) {
+                    val rankedVersions = runCatching {
+                        val arr = JSONArray(targetVersions)
+                        PrintRanker.sortVersions((0 until arr.length()).map { i -> StreamVersion.fromJson(arr.getJSONObject(i)) })
+                    }.getOrNull()
+                    val finalVersionsJson = if (rankedVersions != null && rankedVersions.isNotEmpty()) {
+                        JSONArray().apply { rankedVersions.forEach { put(it.toJson()) } }.toString()
+                    } else targetVersions
                     val cv = ContentValues().apply {
-                        put("versions_json", targetVersions); put("resume_position_ms", resume); put("is_watched", watched); put("in_watchlist", wl)
+                        put("versions_json", finalVersionsJson); put("resume_position_ms", resume); put("is_watched", watched); put("in_watchlist", wl)
+                        if (rankedVersions != null && rankedVersions.isNotEmpty()) put("primary_stream_id", rankedVersions.first().streamId)
                     }
                     db.update("media_items", cv, "dedup_key = ?", arrayOf(target.key))
+                    if (rankedVersions != null && rankedVersions.isNotEmpty()) syncMediaVersions(db, target.key, rankedVersions)
                 }
             }
             db.setTransactionSuccessful()
@@ -766,6 +1097,68 @@ class StreamVaultDatabase(context: Context) :
     /**
      * Updates a single MediaItem after background TMDB / Xtream VOD Info enrichment.
      */
+    fun getCatalogMeanRating(): Double {
+        return runCatching {
+            readableDatabase.rawQuery(
+                "SELECT AVG(rating) FROM media_items WHERE rating > 0.0 AND vote_count >= 100 AND is_adult = 0 AND is_extra = 0",
+                null
+            ).use { c ->
+                if (c.moveToFirst() && !c.isNull(0)) c.getDouble(0).takeIf { it in 1.0..9.5 } ?: 6.4 else 6.4
+            }
+        }.getOrDefault(6.4)
+    }
+
+    fun getLowConfidenceOrUnmatchedQueue(limit: Int = 200): List<MediaItem> {
+        val sql = """
+            SELECT * FROM media_items
+            WHERE is_adult = 0 AND is_extra = 0 AND (tmdb_id <= 0 OR enrichment_confidence < ${TmdbMatcher.CONF_HIGH})
+            ORDER BY added_timestamp DESC, year DESC
+            LIMIT ?
+        """.trimIndent()
+        return readableDatabase.rawQuery(sql, arrayOf(limit.coerceIn(1, 500).toString())).use { readMediaList(it) }
+    }
+
+    fun getVisibleLiveChannelEpgIds(limit: Int = 200): Set<String> {
+        val ids = LinkedHashSet<String>()
+        runCatching {
+            readableDatabase.rawQuery(
+                "SELECT DISTINCT epg_channel_id FROM live_channels WHERE epg_channel_id != '' LIMIT ?",
+                arrayOf(limit.coerceIn(1, 500).toString())
+            ).use { c ->
+                while (c.moveToNext()) c.getString(0)?.takeIf { it.isNotBlank() }?.let { ids.add(it) }
+            }
+        }
+        return ids
+    }
+
+    fun updateLiveChannelEpg(
+        updates: Map<String, Pair<M3uAndEpgImporter.EpgProgram?, M3uAndEpgImporter.EpgProgram?>>
+    ): Int {
+        if (updates.isEmpty()) return 0
+        val db = writableDatabase
+        var updated = 0
+        val fmt = java.text.SimpleDateFormat("HH:mm", Locale.US)
+        db.beginTransactionNonExclusive()
+        try {
+            for ((epgId, pair) in updates) {
+                val (nowProg, nextProg) = pair
+                val timeStr = if (nowProg != null && nowProg.startMs > 0L && nowProg.stopMs > nowProg.startMs) {
+                    "${fmt.format(java.util.Date(nowProg.startMs))}–${fmt.format(java.util.Date(nowProg.stopMs))}"
+                } else ""
+                val cv = ContentValues().apply {
+                    put("current_program", nowProg?.title ?: "")
+                    put("current_program_time", timeStr)
+                    put("next_program", nextProg?.title ?: "")
+                }
+                updated += db.update("live_channels", cv, "epg_channel_id = ?", arrayOf(epgId))
+            }
+            db.setTransactionSuccessful()
+        } finally {
+            db.endTransaction()
+        }
+        return updated
+    }
+
     fun updateEnrichedMetadata(
         dedupKey: String,
         tmdbId: Int,
@@ -785,7 +1178,9 @@ class StreamVaultDatabase(context: Context) :
         embeddedSubLangs: List<String>,
         embeddedAudioLangs: List<String>,
         isAdult: Boolean = false,
-        certification: String = ""
+        certification: String = "",
+        confidence: Int = TmdbMatcher.CONF_HIGH,
+        ratingSource: String = ""
     ) {
         val db = writableDatabase
         val cursor = db.rawQuery(
@@ -837,8 +1232,17 @@ class StreamVaultDatabase(context: Context) :
             put("is_adult", if (finalIsAdult) 1 else 0)
             put("is_extra", if (!finalIsAdult && checkIsExtra(catName)) 1 else 0)
             if (certification.isNotBlank()) put("certification", certification.trim().uppercase(Locale.ROOT))
+            if (ratingSource.isNotBlank()) put("rating_source", ratingSource)
+            put("enrichment_confidence", confidence)
+            if (finalRating > 0.0) {
+                put("sort_score", TmdbMatcher.bayesianSortScore(finalRating, voteCount, getCatalogMeanRating(), 500))
+            }
         }
         db.update("media_items", cv, "dedup_key = ?", arrayOf(dedupKey))
+        runCatching {
+            db.delete("media_fts", "dedup_key = ?", arrayOf(dedupKey))
+            db.execSQL("INSERT INTO media_fts(dedup_key, search_text) VALUES (?, ?)", arrayOf(dedupKey, searchBlob))
+        }
     }
 
     /**
@@ -879,7 +1283,7 @@ class StreamVaultDatabase(context: Context) :
         if (pairs.isEmpty()) return 0
         val db = writableDatabase
         var filled = 0
-        db.beginTransaction()
+        db.beginTransactionNonExclusive()
         try {
             val st = db.compileStatement("UPDATE media_items SET tmdb_id = ? WHERE dedup_key = ? AND (tmdb_id IS NULL OR tmdb_id = 0)")
             for ((key, id) in pairs) {
@@ -1065,9 +1469,9 @@ class StreamVaultDatabase(context: Context) :
         }
 
         // Kids mode rule:
-        // When on: show only titles with age cert <= young child level. Titles with NO certification are hidden!
+        // Show only all-ages titles or explicitly parent-allowlisted non-adult/non-extra titles.
         if (isKids) {
-            whereClauses.add(ContentCertifications.kidsClause("m.certification"))
+            whereClauses.add(kidsFilterSql("m"))
         }
 
         if (filter.mediaTypeFilter != null) {
@@ -1088,12 +1492,21 @@ class StreamVaultDatabase(context: Context) :
             args.addAll(filter.selectedLanguages)
         }
 
-        // Search query across Title, Plot, Cast, Director
+        // Search query across Title, Cast, Director, Genres (FTS4 prefix match when populated, LIKE fallback)
         if (filter.searchQuery.isNotBlank()) {
-            // Word-start matching: every typed word must START a word in the title, cast, director or genre
-            for (token in searchTokens(filter.searchQuery)) {
-                whereClauses.add("m.search_blob LIKE ?")
-                args.add("% $token%")
+            val tokens = searchTokens(filter.searchQuery)
+            val useFts = tokens.isNotEmpty() && runCatching {
+                db.rawQuery("SELECT 1 FROM media_fts LIMIT 1", null).use { it.moveToFirst() }
+            }.getOrDefault(false)
+            if (useFts) {
+                val ftsQuery = tokens.joinToString(" ") { "$it*" }
+                whereClauses.add("m.dedup_key IN (SELECT dedup_key FROM media_fts WHERE search_text MATCH ?)")
+                args.add(ftsQuery)
+            } else {
+                for (token in tokens) {
+                    whereClauses.add("m.search_blob LIKE ? ESCAPE '!'")
+                    args.add("% ${escapeLike(token)}%")
+                }
             }
         }
 
@@ -1117,21 +1530,21 @@ class StreamVaultDatabase(context: Context) :
             args.add("%|$excluded|%")
         }
 
-        // Subtitle filter mode
+        // Subtitle filter mode (#62: TMDB id does not guarantee online subtitles exist)
         when (filter.subtitleFilterMode) {
             SubtitleFilterMode.ANY -> {}
             SubtitleFilterMode.ANY_SUBTITLES -> {
-                whereClauses.add("(m.has_embedded_subtitles = 1 OR m.has_online_subtitles = 1 OR m.tmdb_id > 0)")
+                whereClauses.add("(m.has_embedded_subtitles = 1 OR m.has_online_subtitles = 1)")
             }
             SubtitleFilterMode.EMBEDDED_ONLY -> {
                 whereClauses.add("m.has_embedded_subtitles = 1")
             }
             SubtitleFilterMode.ONLINE_AVAILABLE -> {
-                whereClauses.add("(m.has_online_subtitles = 1 OR m.tmdb_id > 0)")
+                whereClauses.add("m.has_online_subtitles = 1")
             }
             SubtitleFilterMode.SPECIFIC_LANGUAGE -> {
-                whereClauses.add("(m.embedded_sub_langs LIKE ? OR m.has_online_subtitles = 1)")
-                args.add("%${filter.specificSubtitleLanguage}%")
+                whereClauses.add("(m.embedded_sub_langs LIKE ? ESCAPE '!' OR m.has_online_subtitles = 1)")
+                args.add("%${escapeLike(filter.specificSubtitleLanguage)}%")
             }
         }
 
@@ -1151,17 +1564,22 @@ class StreamVaultDatabase(context: Context) :
             }
         }
 
-        // Minimum Rating
+        // Minimum Rating & Votes (#39)
         if (filter.minRating > 0.0) {
             whereClauses.add("m.rating >= ?")
             args.add(filter.minRating.toString())
         }
+        if (filter.minVotes > 0) {
+            whereClauses.add("m.vote_count >= ?")
+            args.add(filter.minVotes.toString())
+        }
 
         // Stream Quality badge
         if (!filter.qualityFilter.isNullOrBlank()) {
-            whereClauses.add("(m.quality_badges LIKE ? OR m.versions_json LIKE ?)")
-            args.add("%${filter.qualityFilter}%")
-            args.add("%${filter.qualityFilter}%")
+            val qEsc = escapeLike(filter.qualityFilter)
+            whereClauses.add("(m.quality_badges LIKE ? ESCAPE '!' OR m.versions_json LIKE ? ESCAPE '!')")
+            args.add("%$qEsc%")
+            args.add("%$qEsc%")
         }
 
         // Hide Watched
@@ -1179,16 +1597,16 @@ class StreamVaultDatabase(context: Context) :
             args.add(filter.serverCategoryId)
         }
 
-        // Actor Chip Filter
+        // Actor Chip Filter (#62 LIKE escaping)
         if (!filter.actorFilter.isNullOrBlank()) {
-            whereClauses.add("m.cast_text LIKE ?")
-            args.add("%${filter.actorFilter}%")
+            whereClauses.add("m.cast_text LIKE ? ESCAPE '!'")
+            args.add("%${escapeLike(filter.actorFilter)}%")
         }
 
-        // Director Chip Filter
+        // Director Chip Filter (#62 LIKE escaping)
         if (!filter.directorFilter.isNullOrBlank()) {
-            whereClauses.add("m.director LIKE ?")
-            args.add("%${filter.directorFilter}%")
+            whereClauses.add("m.director LIKE ? ESCAPE '!'")
+            args.add("%${escapeLike(filter.directorFilter)}%")
         }
 
         val whereSql = if (whereClauses.isEmpty()) "" else "WHERE " + whereClauses.joinToString(" AND ")
@@ -1243,20 +1661,21 @@ class StreamVaultDatabase(context: Context) :
     fun getAutocompleteSuggestions(prefix: String, isKids: Boolean = false, limit: Int = 10): List<String> {
         val clean = prefix.trim()
         if (clean.length < 2) return emptyList()
+        val cleanEsc = escapeLike(clean)
         val db = readableDatabase
         val suggestions = LinkedHashSet<String>()
 
-        val kidsClause = if (isKids) "AND " + ContentCertifications.kidsClause("certification") else ""
+        val kidsClause = if (isKids) "AND " + kidsFilterSql("media_items") else ""
 
         // 1. Matching Titles starting with or containing the prefix
         db.rawQuery(
             """
             SELECT clean_title FROM media_items
-            WHERE is_adult = 0 AND is_extra = 0 $kidsClause AND (clean_title LIKE ? OR clean_title LIKE ?)
-            ORDER BY CASE WHEN clean_title LIKE ? THEN 0 ELSE 1 END, rating DESC
+            WHERE is_adult = 0 AND is_extra = 0 $kidsClause AND (clean_title LIKE ? ESCAPE '!' OR clean_title LIKE ? ESCAPE '!')
+            ORDER BY CASE WHEN clean_title LIKE ? ESCAPE '!' THEN 0 ELSE 1 END, rating DESC
             LIMIT ?
             """.trimIndent(),
-            arrayOf("$clean%", "% $clean%", "$clean%", limit.toString())
+            arrayOf("$cleanEsc%", "% $cleanEsc%", "$cleanEsc%", limit.toString())
         ).use { c ->
             while (c.moveToNext()) {
                 suggestions.add(c.getString(0))
@@ -1268,10 +1687,10 @@ class StreamVaultDatabase(context: Context) :
             db.rawQuery(
                 """
                 SELECT cast_text, director FROM media_items
-                WHERE is_adult = 0 AND is_extra = 0 $kidsClause AND (cast_text LIKE ? OR director LIKE ?)
+                WHERE is_adult = 0 AND is_extra = 0 $kidsClause AND (cast_text LIKE ? ESCAPE '!' OR director LIKE ? ESCAPE '!')
                 LIMIT 25
                 """.trimIndent(),
-                arrayOf("%$clean%", "%$clean%")
+                arrayOf("%$cleanEsc%", "%$cleanEsc%")
             ).use { c ->
                 val lower = clean.lowercase(Locale.ROOT)
                 while (c.moveToNext() && suggestions.size < limit) {
@@ -1307,7 +1726,7 @@ class StreamVaultDatabase(context: Context) :
         offset: Int = 0
     ): List<MediaItem> {
         val db = readableDatabase
-        val kidsClause = if (isKids) "AND " + ContentCertifications.kidsClause("m.certification") else ""
+        val kidsClause = if (isKids) "AND " + kidsFilterSql("m") else ""
 
         // Each condition is 1 when it matches; the sum is computed ONCE per row (not twice) and lets the BEST matches fill
         // the candidate pool. A title that has no genres yet (details not loaded) is matched by its provider category instead.
@@ -1406,11 +1825,151 @@ class StreamVaultDatabase(context: Context) :
     }
 
     /** Kids profiles may only open titles with a young-child rating that are not 18+ / Extras. */
+    private fun escapeLike(s: String): String =
+        s.replace("!", "!!").replace("%", "!%").replace("_", "!_")
+
+    private fun kidsFilterSql(alias: String = "m"): String {
+        val col = if (alias.isBlank()) "certification" else "$alias.certification"
+        val keyRef = if (alias.isBlank()) "media_items.dedup_key" else "$alias.dedup_key"
+        return "(${ContentCertifications.kidsClause(col)} OR EXISTS (SELECT 1 FROM kids_parent_allowlist ka WHERE ka.dedup_key = $keyRef))"
+    }
+
+    fun allowTitleForKids(dedupKey: String): Boolean {
+        if (dedupKey.isBlank()) return false
+        val restricted = readableDatabase.rawQuery(
+            "SELECT is_adult, is_extra FROM media_items WHERE dedup_key = ? LIMIT 1",
+            arrayOf(dedupKey)
+        ).use { c -> if (c.moveToFirst()) (c.getInt(0) == 1 || c.getInt(1) == 1) else true }
+        if (restricted) return false
+        val cv = ContentValues().apply {
+            put("dedup_key", dedupKey)
+            put("added_at", System.currentTimeMillis())
+        }
+        writableDatabase.insertWithOnConflict("kids_parent_allowlist", null, cv, SQLiteDatabase.CONFLICT_REPLACE)
+        return true
+    }
+
+    fun revokeTitleForKids(dedupKey: String) {
+        if (dedupKey.isBlank()) return
+        writableDatabase.delete("kids_parent_allowlist", "dedup_key = ?", arrayOf(dedupKey))
+    }
+
+    fun isParentAllowedForKids(dedupKey: String): Boolean {
+        if (dedupKey.isBlank()) return false
+        return readableDatabase.rawQuery(
+            "SELECT 1 FROM kids_parent_allowlist WHERE dedup_key = ? LIMIT 1",
+            arrayOf(dedupKey)
+        ).use { it.moveToFirst() }
+    }
+
+    fun getKidsParentAllowlist(): Set<String> {
+        val set = linkedSetOf<String>()
+        readableDatabase.rawQuery("SELECT dedup_key FROM kids_parent_allowlist ORDER BY added_at DESC", null).use { c ->
+            while (c.moveToNext()) set.add(c.getString(0))
+        }
+        return set
+    }
+
     fun isKidsAllowed(dedupKey: String): Boolean {
         readableDatabase.rawQuery(
-            "SELECT 1 FROM media_items m WHERE m.dedup_key = ? AND m.is_adult = 0 AND m.is_extra = 0 AND ${ContentCertifications.kidsClause("m.certification")}",
+            "SELECT 1 FROM media_items m WHERE m.dedup_key = ? AND m.is_adult = 0 AND m.is_extra = 0 AND ${kidsFilterSql("m")}",
             arrayOf(dedupKey)
         ).use { return it.moveToFirst() }
+    }
+
+    data class ItemAccessFlags(
+        val isAdult: Boolean,
+        val isExtra: Boolean,
+        val isKidsAllowed: Boolean
+    )
+
+    fun getItemAccessFlags(dedupKey: String): ItemAccessFlags? {
+        readableDatabase.rawQuery(
+            "SELECT is_adult, is_extra, kids_ok, certification FROM media_items WHERE dedup_key = ? LIMIT 1",
+            arrayOf(dedupKey)
+        ).use { c ->
+            if (!c.moveToFirst()) return null
+            val isAdult = c.getInt(0) == 1
+            val isExtra = c.getInt(1) == 1
+            val kidsOk = c.getInt(2) == 1
+            val cert = (c.getString(3) ?: "").trim().uppercase(Locale.ROOT)
+            val isKidsAllowed = !isAdult && !isExtra && ((kidsOk && cert in ContentCertifications.KIDS_CERTIFICATIONS) || isParentAllowedForKids(dedupKey))
+            return ItemAccessFlags(isAdult = isAdult, isExtra = isExtra, isKidsAllowed = isKidsAllowed)
+        }
+    }
+
+    private fun findDedupKeyByStreamIdInVersions(streamId: String): String? {
+        val escaped = streamId
+            .replace("!", "!!")
+            .replace("%", "!%")
+            .replace("_", "!_")
+        val pattern = "%\"streamId\":\"$escaped\"%"
+        readableDatabase.rawQuery(
+            "SELECT dedup_key, versions_json FROM media_items WHERE versions_json LIKE ? ESCAPE '!' LIMIT 20",
+            arrayOf(pattern)
+        ).use { c ->
+            while (c.moveToNext()) {
+                val key = c.getString(0)
+                val vJson = c.getString(1) ?: "[]"
+                val matched = runCatching {
+                    val arr = JSONArray(vJson)
+                    (0 until arr.length()).any { arr.getJSONObject(it).optString("streamId") == streamId }
+                }.getOrDefault(false)
+                if (matched) return key
+            }
+        }
+        return null
+    }
+
+    fun getMediaAccessFlagsByStreamId(streamId: String): ItemAccessFlags? {
+        if (streamId.isBlank()) return null
+        readableDatabase.rawQuery(
+            "SELECT dedup_key FROM media_items WHERE primary_stream_id = ? LIMIT 1",
+            arrayOf(streamId)
+        ).use { c ->
+            if (c.moveToFirst()) return getItemAccessFlags(c.getString(0))
+        }
+        val seriesId = readableDatabase.rawQuery(
+            "SELECT series_id FROM series_episodes WHERE episode_id = ? LIMIT 1",
+            arrayOf(streamId)
+        ).use { c -> if (c.moveToFirst()) c.getString(0) else null }
+        if (!seriesId.isNullOrBlank()) {
+            readableDatabase.rawQuery(
+                "SELECT dedup_key FROM media_items WHERE primary_stream_id = ? LIMIT 1",
+                arrayOf(seriesId)
+            ).use { c ->
+                if (c.moveToFirst()) return getItemAccessFlags(c.getString(0))
+            }
+            findDedupKeyByStreamIdInVersions(seriesId)?.let { return getItemAccessFlags(it) }
+        }
+        return findDedupKeyByStreamIdInVersions(streamId)?.let { getItemAccessFlags(it) }
+    }
+
+    fun getLiveChannelGroup(streamId: String): String? {
+        if (streamId.isBlank()) return null
+        readableDatabase.rawQuery(
+            "SELECT name, category_name FROM live_channels WHERE stream_id = ? LIMIT 1",
+            arrayOf(streamId)
+        ).use { c ->
+            if (!c.moveToFirst()) return null
+            val name = c.getString(0) ?: ""
+            val cat = c.getString(1) ?: ""
+            val catLower = cat.lowercase(Locale.ROOT)
+            val adultCatTokens = listOf("xxx", "18+", "adult", "porn")
+            if (adultCatTokens.any { catLower.contains(it) } || checkIsAdult(name, "", cat, "")) return "adult"
+            val extraLiveTokens = listOf("wwe", "24/7 dance", "vibe stage drama", "stage drama", "islamic")
+            if (extraLiveTokens.any { catLower.contains(it) }) return "extras"
+            return "normal"
+        }
+    }
+
+    fun isRestrictedKey(dedupKey: String): Boolean {
+        if (dedupKey.isBlank()) return false
+        if (dedupKey.startsWith("live:")) {
+            val grp = getLiveChannelGroup(dedupKey.removePrefix("live:"))
+            return grp == "adult" || grp == "extras"
+        }
+        return getItemAccessFlags(dedupKey)?.let { it.isAdult || it.isExtra } ?: false
     }
 
     fun isAdultItem(dedupKey: String): Boolean {
@@ -1425,7 +1984,7 @@ class StreamVaultDatabase(context: Context) :
         val db = readableDatabase
         // Phase B Rule: Adult content NEVER appears in Continue Watching!
         val (sql, args) = if (profileId.isNotBlank()) {
-            val kidsClause = if (isKids) "AND " + ContentCertifications.kidsClause("m.certification") else ""
+            val kidsClause = if (isKids) "AND " + kidsFilterSql("m") else ""
             Pair(
                 """
                 SELECT m.*,
@@ -1447,7 +2006,7 @@ class StreamVaultDatabase(context: Context) :
                 arrayOf(profileId, limit.toString())
             )
         } else {
-            val kidsClause = if (isKids) "AND " + ContentCertifications.kidsClause("certification") else ""
+            val kidsClause = if (isKids) "AND " + kidsFilterSql("media_items") else ""
             Pair(
                 "SELECT * FROM media_items WHERE resume_position_ms > 15000 AND is_watched = 0 AND is_adult = 0 AND is_extra = 0 $kidsClause ORDER BY added_timestamp DESC LIMIT ?",
                 arrayOf(limit.toString())
@@ -1461,7 +2020,7 @@ class StreamVaultDatabase(context: Context) :
         val db = readableDatabase
         // Phase B Rule: Adult content NEVER appears in Watchlist
         val (sql, args) = if (profileId.isNotBlank()) {
-            val kidsClause = if (isKids) "AND " + ContentCertifications.kidsClause("m.certification") else ""
+            val kidsClause = if (isKids) "AND " + kidsFilterSql("m") else ""
             Pair(
                 """
                 SELECT m.*,
@@ -1481,7 +2040,7 @@ class StreamVaultDatabase(context: Context) :
                 arrayOf(profileId)
             )
         } else {
-            val kidsClause = if (isKids) "AND " + ContentCertifications.kidsClause("certification") else ""
+            val kidsClause = if (isKids) "AND " + kidsFilterSql("media_items") else ""
             Pair(
                 "SELECT * FROM media_items WHERE in_watchlist = 1 AND is_adult = 0 AND is_extra = 0 $kidsClause ORDER BY clean_title ASC",
                 emptyArray<String>()
@@ -1492,15 +2051,16 @@ class StreamVaultDatabase(context: Context) :
     }
 
     fun toggleWatchlist(dedupKey: String, profileId: String = ""): Boolean {
+        val canonicalKey = resolveCanonicalKey(dedupKey)
         // Phase B Rule: Adult content can never be added to Watchlist
-        if (isAdultItem(dedupKey)) return false
+        if (isAdultItem(canonicalKey)) return false
         val db = writableDatabase
         val now = System.currentTimeMillis()
         var newState = false
 
         if (profileId.isNotBlank()) {
             var exists = false
-            db.rawQuery("SELECT in_watchlist FROM profile_media_state WHERE profile_id = ? AND dedup_key = ?", arrayOf(profileId, dedupKey)).use { c ->
+            db.rawQuery("SELECT in_watchlist FROM profile_media_state WHERE profile_id = ? AND dedup_key = ?", arrayOf(profileId, canonicalKey)).use { c ->
                 if (c.moveToFirst()) {
                     exists = true
                     newState = c.getInt(0) == 0
@@ -1513,32 +2073,83 @@ class StreamVaultDatabase(context: Context) :
                 put("updated_at", now)
             }
             if (exists) {
-                db.update("profile_media_state", cv, "profile_id = ? AND dedup_key = ?", arrayOf(profileId, dedupKey))
+                db.update("profile_media_state", cv, "profile_id = ? AND dedup_key = ?", arrayOf(profileId, canonicalKey))
             } else {
                 cv.put("profile_id", profileId)
-                cv.put("dedup_key", dedupKey)
+                cv.put("dedup_key", canonicalKey)
                 db.insert("profile_media_state", null, cv)
             }
         } else {
-            db.rawQuery("SELECT in_watchlist FROM media_items WHERE dedup_key = ?", arrayOf(dedupKey)).use { c ->
+            db.rawQuery("SELECT in_watchlist FROM media_items WHERE dedup_key = ?", arrayOf(canonicalKey)).use { c ->
                 if (c.moveToFirst()) newState = c.getInt(0) == 0
             }
             val cv = ContentValues().apply { put("in_watchlist", if (newState) 1 else 0) }
-            db.update("media_items", cv, "dedup_key = ?", arrayOf(dedupKey))
+            db.update("media_items", cv, "dedup_key = ?", arrayOf(canonicalKey))
         }
         return newState
     }
 
+    fun setWatchlistState(dedupKey: String, inWatchlist: Boolean, profileId: String = ""): Boolean {
+        val canonicalKey = resolveCanonicalKey(dedupKey)
+        if (isAdultItem(canonicalKey)) return false
+        val db = writableDatabase
+        val now = System.currentTimeMillis()
+        if (profileId.isNotBlank()) {
+            val cv = ContentValues().apply {
+                put("in_watchlist", if (inWatchlist) 1 else 0)
+                put("updated_at", now)
+            }
+            val rows = db.update("profile_media_state", cv, "profile_id = ? AND dedup_key = ?", arrayOf(profileId, canonicalKey))
+            if (rows == 0) {
+                cv.put("profile_id", profileId)
+                cv.put("dedup_key", canonicalKey)
+                db.insert("profile_media_state", null, cv)
+            }
+        } else {
+            val cv = ContentValues().apply { put("in_watchlist", if (inWatchlist) 1 else 0) }
+            db.update("media_items", cv, "dedup_key = ?", arrayOf(canonicalKey))
+        }
+        return inWatchlist
+    }
+
+    fun setWatchedState(dedupKey: String, isWatched: Boolean, profileId: String = ""): Boolean {
+        val canonicalKey = resolveCanonicalKey(dedupKey)
+        if (isAdultItem(canonicalKey)) return false
+        val db = writableDatabase
+        val now = System.currentTimeMillis()
+        if (profileId.isNotBlank()) {
+            val cv = ContentValues().apply {
+                put("is_watched", if (isWatched) 1 else 0)
+                if (isWatched) put("resume_position_ms", 0L)
+                put("updated_at", now)
+            }
+            val rows = db.update("profile_media_state", cv, "profile_id = ? AND dedup_key = ?", arrayOf(profileId, canonicalKey))
+            if (rows == 0) {
+                cv.put("profile_id", profileId)
+                cv.put("dedup_key", canonicalKey)
+                db.insert("profile_media_state", null, cv)
+            }
+        } else {
+            val cv = ContentValues().apply {
+                put("is_watched", if (isWatched) 1 else 0)
+                if (isWatched) put("resume_position_ms", 0L)
+            }
+            db.update("media_items", cv, "dedup_key = ?", arrayOf(canonicalKey))
+        }
+        return isWatched
+    }
+
     fun toggleWatched(dedupKey: String, profileId: String = ""): Boolean {
+        val canonicalKey = resolveCanonicalKey(dedupKey)
         // Phase B Rule: Adult content can never be marked watched
-        if (isAdultItem(dedupKey)) return false
+        if (isAdultItem(canonicalKey)) return false
         val db = writableDatabase
         val now = System.currentTimeMillis()
         var newState = false
 
         if (profileId.isNotBlank()) {
             var exists = false
-            db.rawQuery("SELECT is_watched FROM profile_media_state WHERE profile_id = ? AND dedup_key = ?", arrayOf(profileId, dedupKey)).use { c ->
+            db.rawQuery("SELECT is_watched FROM profile_media_state WHERE profile_id = ? AND dedup_key = ?", arrayOf(profileId, canonicalKey)).use { c ->
                 if (c.moveToFirst()) {
                     exists = true
                     newState = c.getInt(0) == 0
@@ -1552,26 +2163,27 @@ class StreamVaultDatabase(context: Context) :
                 put("updated_at", now)
             }
             if (exists) {
-                db.update("profile_media_state", cv, "profile_id = ? AND dedup_key = ?", arrayOf(profileId, dedupKey))
+                db.update("profile_media_state", cv, "profile_id = ? AND dedup_key = ?", arrayOf(profileId, canonicalKey))
             } else {
                 cv.put("profile_id", profileId)
-                cv.put("dedup_key", dedupKey)
+                cv.put("dedup_key", canonicalKey)
                 db.insert("profile_media_state", null, cv)
             }
         } else {
-            db.rawQuery("SELECT is_watched FROM media_items WHERE dedup_key = ?", arrayOf(dedupKey)).use { c ->
+            db.rawQuery("SELECT is_watched FROM media_items WHERE dedup_key = ?", arrayOf(canonicalKey)).use { c ->
                 if (c.moveToFirst()) newState = c.getInt(0) == 0
             }
             val cv = ContentValues().apply {
                 put("is_watched", if (newState) 1 else 0)
                 if (newState) put("resume_position_ms", 0L)
             }
-            db.update("media_items", cv, "dedup_key = ?", arrayOf(dedupKey))
+            db.update("media_items", cv, "dedup_key = ?", arrayOf(canonicalKey))
         }
         return newState
     }
 
     fun getItemByDedupKey(dedupKey: String, profileId: String = ""): MediaItem? {
+        val canonicalKey = resolveCanonicalKey(dedupKey)
         val db = readableDatabase
         val sql = if (profileId.isNotBlank()) {
             """
@@ -1588,7 +2200,7 @@ class StreamVaultDatabase(context: Context) :
         } else {
             "SELECT * FROM media_items WHERE dedup_key = ? LIMIT 1"
         }
-        val args = if (profileId.isNotBlank()) arrayOf(profileId, dedupKey) else arrayOf(dedupKey)
+        val args = if (profileId.isNotBlank()) arrayOf(profileId, canonicalKey) else arrayOf(canonicalKey)
         db.rawQuery(sql, args).use { c ->
             val list = readMediaList(c)
             return list.firstOrNull()
@@ -1596,56 +2208,63 @@ class StreamVaultDatabase(context: Context) :
     }
 
     fun setUserStarRating(dedupKey: String, starRating: Double, profileId: String = "") {
-        if (isAdultItem(dedupKey)) return
+        val canonicalKey = resolveCanonicalKey(dedupKey)
+        if (isAdultItem(canonicalKey)) return
+        if (profileId.isBlank()) return
         val db = writableDatabase
         val now = System.currentTimeMillis()
-        if (profileId.isNotBlank()) {
-            val cv = ContentValues().apply {
-                put("user_rating", starRating)
-                put("updated_at", now)
-            }
-            val rows = db.update("profile_media_state", cv, "profile_id = ? AND dedup_key = ?", arrayOf(profileId, dedupKey))
-            if (rows == 0) {
-                cv.put("profile_id", profileId)
-                cv.put("dedup_key", dedupKey)
-                db.insert("profile_media_state", null, cv)
-            }
+        val cv = ContentValues().apply {
+            put("user_rating", starRating)
+            put("updated_at", now)
         }
-        val cv = ContentValues().apply { put("rating", starRating) }
-        db.update("media_items", cv, "dedup_key = ?", arrayOf(dedupKey))
+        val rows = db.update("profile_media_state", cv, "profile_id = ? AND dedup_key = ?", arrayOf(profileId, canonicalKey))
+        if (rows == 0) {
+            cv.put("profile_id", profileId)
+            cv.put("dedup_key", canonicalKey)
+            db.insert("profile_media_state", null, cv)
+        }
     }
 
-    fun savePlaybackProgress(dedupKey: String, positionMs: Long, durationMs: Long, profileId: String = ""): Boolean {
+    fun savePlaybackProgress(
+        dedupKey: String,
+        positionMs: Long,
+        durationMs: Long,
+        profileId: String = "",
+        explicitWatched: Boolean? = null
+    ): Boolean {
+        val canonicalKey = resolveCanonicalKey(dedupKey)
         // Phase B Rule: Never record progress, resume position, or watched flag for adult titles
-        if (isAdultItem(dedupKey)) {
+        if (isAdultItem(canonicalKey)) {
             return false
         }
         val db = writableDatabase
-        val finished = durationMs > 60_000L && positionMs.toDouble() / durationMs.toDouble() >= 0.90
+        val finished = explicitWatched ?: (durationMs > 60_000L && positionMs.toDouble() / durationMs.toDouble() >= 0.92)
         val now = System.currentTimeMillis()
 
         if (profileId.isNotBlank()) {
             val cv = ContentValues().apply {
                 put("resume_position_ms", if (finished) 0L else positionMs)
                 put("duration_ms", durationMs)
-                if (finished) put("is_watched", 1)
+                if (explicitWatched != null) put("is_watched", if (explicitWatched) 1 else 0)
+                else if (finished) put("is_watched", 1)
                 put("updated_at", now)
             }
-            val rows = db.update("profile_media_state", cv, "profile_id = ? AND dedup_key = ?", arrayOf(profileId, dedupKey))
+            val rows = db.update("profile_media_state", cv, "profile_id = ? AND dedup_key = ?", arrayOf(profileId, canonicalKey))
             if (rows == 0) {
                 cv.put("profile_id", profileId)
-                cv.put("dedup_key", dedupKey)
-                cv.put("is_watched", if (finished) 1 else 0)
+                cv.put("dedup_key", canonicalKey)
+                cv.put("is_watched", explicitWatched?.let { if (it) 1 else 0 } ?: if (finished) 1 else 0)
                 db.insert("profile_media_state", null, cv)
             }
+        } else {
+            val cv = ContentValues().apply {
+                put("resume_position_ms", if (finished) 0L else positionMs)
+                put("duration_ms", durationMs)
+                if (explicitWatched != null) put("is_watched", if (explicitWatched) 1 else 0)
+                else if (finished) put("is_watched", 1)
+            }
+            db.update("media_items", cv, "dedup_key = ?", arrayOf(canonicalKey))
         }
-
-        val cv = ContentValues().apply {
-            put("resume_position_ms", if (finished) 0L else positionMs)
-            put("duration_ms", durationMs)
-            if (finished) put("is_watched", 1)
-        }
-        db.update("media_items", cv, "dedup_key = ?", arrayOf(dedupKey))
         return true
     }
 
@@ -1717,7 +2336,7 @@ class StreamVaultDatabase(context: Context) :
         if (keys.isEmpty()) return
         ensureCloudPendingTable()
         val db = writableDatabase
-        db.beginTransaction()
+        db.beginTransactionNonExclusive()
         try {
             for (k in keys) db.execSQL("INSERT OR IGNORE INTO cloud_upload_pending (dedup_key) VALUES (?)", arrayOf(k))
             db.setTransactionSuccessful()
@@ -1728,7 +2347,7 @@ class StreamVaultDatabase(context: Context) :
         if (keys.isEmpty()) return
         ensureCloudPendingTable()
         val db = writableDatabase
-        db.beginTransaction()
+        db.beginTransactionNonExclusive()
         try {
             for (k in keys) db.execSQL("DELETE FROM cloud_upload_pending WHERE dedup_key = ?", arrayOf(k))
             db.setTransactionSuccessful()
@@ -1794,22 +2413,39 @@ class StreamVaultDatabase(context: Context) :
         return list
     }
 
-    fun saveEpisodeProgress(episodeId: String, positionMs: Long, durationMs: Long, profileId: String = "") {
+    data class EpisodeProgressInfo(
+        val episodeId: String,
+        val resumePositionMs: Long,
+        val durationSecs: Int,
+        val isWatched: Boolean,
+        val updatedAt: Long
+    )
+
+    fun saveEpisodeProgress(
+        episodeId: String,
+        positionMs: Long,
+        durationMs: Long,
+        profileId: String = "",
+        explicitWatched: Boolean? = null
+    ) {
+        if (episodeId.isBlank()) return
         val db = writableDatabase
-        val finished = durationMs > 60_000L && positionMs.toDouble() / durationMs.toDouble() >= 0.90
+        val finished = explicitWatched ?: (durationMs > 60_000L && positionMs.toDouble() / durationMs.toDouble() >= 0.92)
         val now = System.currentTimeMillis()
 
         if (profileId.isNotBlank()) {
             val cv = ContentValues().apply {
                 put("resume_position_ms", if (finished) 0L else positionMs)
-                put("duration_secs", (durationMs / 1000).toInt())
-                if (finished) put("is_watched", 1)
+                if (durationMs > 0L) put("duration_secs", (durationMs / 1000).toInt())
+                if (explicitWatched != null) put("is_watched", if (explicitWatched) 1 else 0)
+                else if (finished) put("is_watched", 1)
                 put("updated_at", now)
             }
             val rows = db.update("profile_episode_state", cv, "profile_id = ? AND episode_id = ?", arrayOf(profileId, episodeId))
             if (rows == 0) {
                 cv.put("profile_id", profileId)
                 cv.put("episode_id", episodeId)
+                if (!cv.containsKey("duration_secs")) cv.put("duration_secs", 0)
                 cv.put("is_watched", if (finished) 1 else 0)
                 db.insert("profile_episode_state", null, cv)
             }
@@ -1817,9 +2453,58 @@ class StreamVaultDatabase(context: Context) :
 
         val cv = ContentValues().apply {
             put("resume_position_ms", if (finished) 0L else positionMs)
-            if (finished) put("is_watched", 1)
+            if (explicitWatched != null) put("is_watched", if (explicitWatched) 1 else 0)
+            else if (finished) put("is_watched", 1)
         }
         db.update("series_episodes", cv, "episode_id = ?", arrayOf(episodeId))
+    }
+
+    fun getEpisodeProgressMap(episodeIds: List<String>, profileId: String = ""): Map<String, EpisodeProgressInfo> {
+        val cleanIds = episodeIds.filter { it.isNotBlank() }.distinct()
+        if (cleanIds.isEmpty()) return emptyMap()
+        val result = linkedMapOf<String, EpisodeProgressInfo>()
+        val db = readableDatabase
+        cleanIds.chunked(250).forEach { chunk ->
+            val ph = chunk.joinToString(",") { "?" }
+            db.rawQuery(
+                "SELECT episode_id, resume_position_ms, duration_secs, is_watched FROM series_episodes WHERE episode_id IN ($ph)",
+                chunk.toTypedArray()
+            ).use { c ->
+                while (c.moveToNext()) {
+                    val id = c.getString(0)
+                    result[id] = EpisodeProgressInfo(id, c.getLong(1), c.getInt(2), c.getInt(3) == 1, 0L)
+                }
+            }
+            if (profileId.isNotBlank()) {
+                val args = arrayOf(profileId) + chunk.toTypedArray()
+                db.rawQuery(
+                    "SELECT episode_id, resume_position_ms, duration_secs, is_watched, updated_at FROM profile_episode_state WHERE profile_id = ? AND episode_id IN ($ph)",
+                    args
+                ).use { c ->
+                    while (c.moveToNext()) {
+                        val id = c.getString(0)
+                        val prev = result[id]
+                        result[id] = EpisodeProgressInfo(
+                            episodeId = id,
+                            resumePositionMs = c.getLong(1),
+                            durationSecs = c.getInt(2).takeIf { it > 0 } ?: (prev?.durationSecs ?: 0),
+                            isWatched = c.getInt(3) == 1,
+                            updatedAt = c.getLong(4)
+                        )
+                    }
+                }
+            }
+        }
+        return result
+    }
+
+    fun getLastWatchedEpisodeId(episodeIds: List<String>, profileId: String = ""): String? {
+        if (episodeIds.isEmpty() || profileId.isBlank()) return null
+        val map = getEpisodeProgressMap(episodeIds, profileId)
+        return map.values
+            .filter { it.updatedAt > 0L }
+            .maxByOrNull { it.updatedAt }
+            ?.episodeId
     }
 
     // Live TV Channels
@@ -1961,7 +2646,7 @@ class StreamVaultDatabase(context: Context) :
     /** Latest added titles: last [days] days, newest first, at most [maxItems]; if fewer than [minItems], the newest [fillTo]. */
     fun getLatestAdded(mediaType: String, isKids: Boolean, days: Int = 14, maxItems: Int = 50, minItems: Int = 10, fillTo: Int = 30, group: String = "normal"): List<MediaItem> {
         val db = readableDatabase
-        val kidsClause = if (isKids) "AND " + ContentCertifications.kidsClause("certification") else ""
+        val kidsClause = if (isKids) "AND " + kidsFilterSql("media_items") else ""
         val cutoff = System.currentTimeMillis() / 1000 - days * 86400L
         val groupWhere = when (group) {
             "adult" -> "is_adult = 1"
@@ -2144,7 +2829,13 @@ class StreamVaultDatabase(context: Context) :
         return null
     }
 
-    fun createProfile(name: String, avatarColor: String, theme: String, isKids: Boolean): UserProfile? {
+    fun createProfile(
+        name: String,
+        avatarColor: String,
+        theme: String,
+        isKids: Boolean,
+        requestedId: String? = null
+    ): UserProfile? {
         val db = writableDatabase
         var count = 0
         db.rawQuery("SELECT COUNT(*) FROM profiles", null).use { c ->
@@ -2153,7 +2844,21 @@ class StreamVaultDatabase(context: Context) :
         if (count >= 5) {
             return null // Strict Limit: Max 5 profiles per account
         }
-        val id = "prof_" + java.util.UUID.randomUUID().toString().take(8)
+        val cleanRequested = requestedId?.trim()?.takeIf {
+            it.matches(Regex("^[A-Za-z0-9_-]{3,64}$"))
+        }
+        val requestedExists = if (cleanRequested != null) {
+            db.rawQuery("SELECT 1 FROM profiles WHERE profile_id = ? LIMIT 1", arrayOf(cleanRequested)).use { c ->
+                c.moveToFirst()
+            }
+        } else {
+            false
+        }
+        val id = if (cleanRequested != null && !requestedExists) {
+            cleanRequested
+        } else {
+            "prof_" + java.util.UUID.randomUUID().toString().take(8)
+        }
         val now = System.currentTimeMillis()
         val prof = UserProfile(
             id = id,
@@ -2194,7 +2899,7 @@ class StreamVaultDatabase(context: Context) :
         val prof = getProfileById(id) ?: return false
         if (prof.isPrimary) return false // Primary profile cannot be deleted
 
-        db.beginTransaction()
+        db.beginTransactionNonExclusive()
         try {
             db.delete("profiles", "profile_id = ?", arrayOf(id))
             db.delete("profile_media_state", "profile_id = ?", arrayOf(id))
@@ -2244,9 +2949,10 @@ class StreamVaultDatabase(context: Context) :
     /** Removes titles, episodes and channels only: profiles, watchlists, watched marks and resume points stay. */
     fun clearTitlesOnly() {
         val db = writableDatabase
-        db.beginTransaction()
+        db.beginTransactionNonExclusive()
         try {
             db.delete("media_items", null, null)
+            runCatching { db.delete("media_fts", null, null) }
             db.delete("series_episodes", null, null)
             db.delete("live_channels", null, null)
             db.setTransactionSuccessful()
@@ -2257,9 +2963,11 @@ class StreamVaultDatabase(context: Context) :
 
     fun clearCatalog() {
         val db = writableDatabase
-        db.beginTransaction()
+        db.beginTransactionNonExclusive()
         try {
             db.delete("media_items", null, null)
+            runCatching { db.delete("media_fts", null, null) }
+            runCatching { db.delete("kids_parent_allowlist", null, null) }
             db.delete("series_episodes", null, null)
             db.delete("live_channels", null, null)
             db.delete("pinned_smart_rows", null, null)
@@ -2371,6 +3079,7 @@ class StreamVaultDatabase(context: Context) :
                 val versionsJson = c.getString(c.getColumnIndexOrThrow("versions_json")) ?: "[]"
 
                 val isAdult = c.getColumnIndex("is_adult").let { if (it >= 0) c.getInt(it) == 1 else false }
+                val isExtra = c.getColumnIndex("is_extra").let { if (it >= 0) c.getInt(it) == 1 else false }
                 val cert = c.getColumnIndex("certification").let { if (it >= 0) c.getString(it) ?: "" else "" }
                 val ratingSource = c.getColumnIndex("rating_source").let { if (it >= 0) c.getString(it) ?: "" else "" }
 
@@ -2425,6 +3134,7 @@ class StreamVaultDatabase(context: Context) :
                         resumePositionMs = resumePos,
                         durationMs = durationMs,
                         isAdult = isAdult,
+                        isExtra = isExtra,
                         certification = cert,
                         ratingSource = ratingSource,
                         userRating = userRating,
@@ -2438,14 +3148,16 @@ class StreamVaultDatabase(context: Context) :
 }
 
 
-/** Lower-case words made only of letters and digits, separated by single spaces (same rule for stored text and typed text). */
+/** Lower-case accent-folded words made only of letters and digits, separated by single spaces. */
 internal fun searchWords(s: String): List<String> {
     val sb = StringBuilder(s.length)
     var i = 0
-    val n = java.text.Normalizer.normalize(s, java.text.Normalizer.Form.NFC).lowercase(Locale.ROOT)
+    val n = java.text.Normalizer.normalize(s, java.text.Normalizer.Form.NFD).lowercase(Locale.ROOT)
     while (i < n.length) {
         val cp = n.codePointAt(i)
-        sb.appendCodePoint(if (Character.isLetterOrDigit(cp)) cp else ' '.code)
+        if (Character.getType(cp) != Character.NON_SPACING_MARK.toInt()) {
+            sb.appendCodePoint(if (Character.isLetterOrDigit(cp)) cp else ' '.code)
+        }
         i += Character.charCount(cp)
     }
     return sb.toString().split(' ').filter { it.isNotEmpty() }

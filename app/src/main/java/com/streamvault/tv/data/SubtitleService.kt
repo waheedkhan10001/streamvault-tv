@@ -2,27 +2,30 @@ package com.streamvault.tv.data
 
 import android.content.Context
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.async
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.withContext
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.File
+import java.nio.charset.Charset
+import java.text.Normalizer
 import java.util.Locale
 import java.util.concurrent.TimeUnit
 
 /**
- * Built-in Online Multi-Language Subtitle Downloader.
- * Queries free Wyzie Subs / OpenSubtitles / SubDL index by TMDB ID or IMDb ID
- * so even IPTV movies that have zero embedded subtitles can play with synced
- * multi-language subtitles (English, Urdu, Hindi, Arabic, Spanish, etc.)
- * plus live +/- timing offset adjustments!
+ * Built-in Online Multi-Language Subtitle Downloader (#17-#20).
+ * Queries Wyzie Subs + Stremio OpenSubtitles fallback in parallel, ranks results by
+ * language preference, release-name match, non-hearing-impaired preference, and download count,
+ * remembers per-title timing offsets, and prunes old cached files.
  */
 class SubtitleService(private val context: Context) {
 
     private val httpClient = OkHttpClient.Builder()
-        .connectTimeout(12, TimeUnit.SECONDS)
-        .readTimeout(15, TimeUnit.SECONDS)
+        .connectTimeout(5, TimeUnit.SECONDS)
+        .readTimeout(6, TimeUnit.SECONDS)
         .followRedirects(true)
         .build()
 
@@ -46,8 +49,98 @@ class SubtitleService(private val context: Context) {
     )
 
     companion object {
-        /** Lower-case letters and digits only, so "Spider-Man: Homecoming" and "spider man homecoming" compare equal. */
-        fun normalizeTitle(t: String): String = t.lowercase(Locale.ROOT).replace(Regex("[^a-z0-9]+"), "")
+        private val NON_ALNUM_UNICODE = Regex("""[^\p{L}\p{N}]+""")
+        private val TOKEN_SPLIT_REGEX = Regex("""[^\p{L}\p{N}]+""")
+        private val ISO3_TO_ISO2 = mapOf(
+            "eng" to "en",
+            "urd" to "ur",
+            "hin" to "hi",
+            "ara" to "ar",
+            "spa" to "es",
+            "fre" to "fr",
+            "fra" to "fr",
+            "deu" to "de",
+            "ger" to "de",
+            "tur" to "tr",
+            "kor" to "ko",
+            "jpn" to "ja",
+            "por" to "pt",
+            "pob" to "pt",
+            "rus" to "ru",
+            "ita" to "it",
+            "per" to "fa",
+            "fas" to "fa"
+        )
+        private val RELEASE_TAGS = setOf(
+            "4k", "2160p", "1080p", "720p", "480p", "bluray", "bdrip", "brrip", "remux",
+            "webdl", "web", "webrip", "hdrip", "hevc", "x265", "h265", "x264", "h264",
+            "av1", "hdr", "hdr10", "atmos", "ddp5", "ac3", "dts", "dual", "yts", "rarbg"
+        )
+
+        /**
+         * Unicode-aware title normalization (#18): keeps letters and digits from Urdu, Hindi, Arabic,
+         * accented Latin, etc. while stripping punctuation and collapsing whitespace.
+         */
+        fun normalizeTitle(t: String): String =
+            Normalizer.normalize(t, Normalizer.Form.NFKC)
+                .lowercase(Locale.ROOT)
+                .replace(NON_ALNUM_UNICODE, "")
+
+        fun normalizeLanguageCode(raw: String): String {
+            val clean = raw.trim().lowercase(Locale.ROOT).substringBefore('-').substringBefore('_')
+            return ISO3_TO_ISO2[clean] ?: clean
+        }
+
+        /**
+         * Ranks subtitles by:
+         * 1) Preferred language order
+         * 2) Release-name match against [releaseHint]
+         * 3) Non-hearing-impaired before HI
+         * 4) Higher download count
+         */
+        fun rankSubtitles(
+            tracks: List<SubtitleTrackItem>,
+            preferredLangs: List<String>,
+            releaseHint: String = ""
+        ): List<SubtitleTrackItem> {
+            val normPrefs = preferredLangs.map { normalizeLanguageCode(it) }
+            val hintTokens = tokenizeRelease(releaseHint)
+            return tracks.sortedWith(
+                compareBy<SubtitleTrackItem> { item ->
+                    val idx = normPrefs.indexOf(normalizeLanguageCode(item.languageCode))
+                    if (idx >= 0) idx else 999
+                }.thenByDescending { item ->
+                    releaseMatchScore(item.releaseName, hintTokens)
+                }.thenBy { item ->
+                    if (item.isHearingImpaired) 1 else 0
+                }.thenByDescending { item ->
+                    item.downloadCount
+                }.thenBy { item ->
+                    item.languageName
+                }
+            )
+        }
+
+        private fun tokenizeRelease(text: String): Set<String> {
+            if (text.isBlank()) return emptySet()
+            return Normalizer.normalize(text, Normalizer.Form.NFKC)
+                .lowercase(Locale.ROOT)
+                .split(TOKEN_SPLIT_REGEX)
+                .filter { it.length >= 2 }
+                .toSet()
+        }
+
+        private fun releaseMatchScore(releaseName: String, hintTokens: Set<String>): Int {
+            if (releaseName.isBlank() || hintTokens.isEmpty()) return 0
+            val relTokens = tokenizeRelease(releaseName)
+            var score = 0
+            for (tok in relTokens) {
+                if (tok in hintTokens) {
+                    score += if (tok in RELEASE_TAGS) 3 else 1
+                }
+            }
+            return score
+        }
 
         /**
          * Picks the TMDB id out of a search answer, but ONLY when it is certainly the same title:
@@ -90,22 +183,42 @@ class SubtitleService(private val context: Context) {
     }
 
     /**
-     * Searches online subtitle providers for a given movie or episode by TMDB ID / IMDb ID.
+     * Searches online subtitle providers (Wyzie + OpenSubtitles Stremio addon fallback) in parallel,
+     * then ranks matches by preferred languages, release similarity, non-HI, and download count.
      */
     suspend fun searchOnlineSubtitles(
         tmdbId: Int,
         imdbId: String,
         season: Int? = null,
         episode: Int? = null,
-        preferredLangs: List<String> = listOf("en", "ur", "hi", "ar")
+        preferredLangs: List<String> = listOf("en", "ur", "hi", "ar"),
+        releaseHint: String = ""
     ): List<SubtitleTrackItem> = withContext(Dispatchers.IO) {
-        val results = mutableListOf<SubtitleTrackItem>()
         val lookupId = when {
             tmdbId > 0 -> tmdbId.toString()
             imdbId.isNotBlank() -> imdbId
             else -> return@withContext emptyList()
         }
 
+        val combined = coroutineScope {
+            val wyzieDeferred = async { fetchFromWyzie(lookupId, season, episode) }
+            val fallbackDeferred = async {
+                if (imdbId.startsWith("tt", ignoreCase = true)) {
+                    fetchFromOpenSubtitlesFallback(imdbId, season, episode)
+                } else {
+                    emptyList()
+                }
+            }
+            val primary = wyzieDeferred.await()
+            val backup = fallbackDeferred.await()
+            (primary + backup).distinctBy { it.downloadUrl }
+        }
+
+        rankSubtitles(combined, preferredLangs, releaseHint)
+    }
+
+    private fun fetchFromWyzie(lookupId: String, season: Int?, episode: Int?): List<SubtitleTrackItem> {
+        val list = mutableListOf<SubtitleTrackItem>()
         runCatching {
             val epParams = if (season != null && episode != null) "&season=$season&episode=$episode" else ""
             val url = "https://sub.wyzie.ru/search?id=$lookupId$epParams"
@@ -122,33 +235,83 @@ class SubtitleService(private val context: Context) {
                     val obj = arr.getJSONObject(i)
                     val id = obj.optString("id", "sub_$i")
                     val subUrl = obj.optString("url")
-                    val langCode = obj.optString("language", "en").lowercase(Locale.ROOT)
-                    val displayLang = obj.optString("display", langCodeToName[langCode] ?: langCode.uppercase())
+                    val langCode = normalizeLanguageCode(obj.optString("language", "en"))
+                    val displayLang = obj.optString("display", langCodeToName[langCode] ?: langCode.uppercase(Locale.ROOT))
                     val format = obj.optString("format", "srt")
+                    val relName = obj.optString("release", obj.optString("fileName", ""))
+                    val isHi = obj.optBoolean("isHearingImpaired", obj.optBoolean("hearingImpaired", obj.optBoolean("hi", false)))
+                    val downloads = obj.optInt("downloadCount", obj.optInt("downloads", 0))
                     if (subUrl.isNotBlank()) {
-                        results.add(
+                        list.add(
                             SubtitleTrackItem(
                                 id = id,
-                                label = "🌐 Online: $displayLang (${format.uppercase()})",
+                                label = "Online: $displayLang (${format.uppercase(Locale.ROOT)})",
                                 languageCode = langCode,
                                 languageName = displayLang,
                                 isEmbedded = false,
                                 downloadUrl = subUrl,
-                                format = format
+                                format = format,
+                                releaseName = relName,
+                                isHearingImpaired = isHi,
+                                downloadCount = downloads,
+                                sourceProvider = "wyzie"
                             )
                         )
                     }
                 }
             }
         }
+        return list
+    }
 
-        // Sort so user's preferred subtitle languages appear at the very top of the list
-        results.sortedWith(
-            compareBy<SubtitleTrackItem> { item ->
-                val idx = preferredLangs.indexOf(item.languageCode)
-                if (idx >= 0) idx else 999
-            }.thenBy { it.languageName }
-        )
+    private fun fetchFromOpenSubtitlesFallback(imdbId: String, season: Int?, episode: Int?): List<SubtitleTrackItem> {
+        val list = mutableListOf<SubtitleTrackItem>()
+        runCatching {
+            val endpoint = if (season != null && episode != null) {
+                "https://opensubtitles-v3.strem.io/subtitles/series/${imdbId}:${season}:${episode}.json"
+            } else {
+                "https://opensubtitles-v3.strem.io/subtitles/movie/${imdbId}.json"
+            }
+            val req = Request.Builder()
+                .url(endpoint)
+                .header("User-Agent", "StreamVaultTV/1.0")
+                .build()
+            httpClient.newCall(req).execute().use { resp ->
+                if (!resp.isSuccessful) return@use
+                val body = resp.body?.string() ?: return@use
+                val arr = JSONObject(body).optJSONArray("subtitles") ?: return@use
+                for (i in 0 until arr.length()) {
+                    val obj = arr.getJSONObject(i)
+                    val subUrl = obj.optString("url")
+                    val rawLang = obj.optString("lang", "en")
+                    val langCode = normalizeLanguageCode(rawLang)
+                    val displayLang = langCodeToName[langCode] ?: langCode.uppercase(Locale.ROOT)
+                    val id = obj.optString("id", "os_$i")
+                    val relName = obj.optString("SubFileName", obj.optString("release", ""))
+                    val isHi = obj.optBoolean("SubHearingImpaired", false)
+                    val downloads = obj.optInt("SubDownloadsCnt", 0)
+                    val format = if (subUrl.contains(".vtt", ignoreCase = true)) "vtt" else "srt"
+                    if (subUrl.isNotBlank()) {
+                        list.add(
+                            SubtitleTrackItem(
+                                id = "os_$id",
+                                label = "Online: $displayLang (${format.uppercase(Locale.ROOT)})",
+                                languageCode = langCode,
+                                languageName = displayLang,
+                                isEmbedded = false,
+                                downloadUrl = subUrl,
+                                format = format,
+                                releaseName = relName,
+                                isHearingImpaired = isHi,
+                                downloadCount = downloads,
+                                sourceProvider = "opensubtitles"
+                            )
+                        )
+                    }
+                }
+            }
+        }
+        return list
     }
 
     /**
@@ -160,7 +323,9 @@ class SubtitleService(private val context: Context) {
         offsetMs: Long = 0L
     ): File? = withContext(Dispatchers.IO) {
         runCatching {
-            val rawFile = File(subtitleCacheDir, "raw_${track.id.replace(Regex("[^a-zA-Z0-9_-]"), "")}.srt")
+            val safeId = track.id.replace(Regex("""[^a-zA-Z0-9_-]"""), "_")
+            val ext = if (track.format.equals("vtt", true)) "vtt" else "srt"
+            val rawFile = File(subtitleCacheDir, "raw_${safeId}.$ext")
             if (!rawFile.exists() || rawFile.length() == 0L) {
                 val req = Request.Builder().url(track.downloadUrl).header("User-Agent", "StreamVaultTV/1.0").build()
                 httpClient.newCall(req).execute().use { resp ->
@@ -173,12 +338,52 @@ class SubtitleService(private val context: Context) {
             if (offsetMs == 0L) {
                 return@withContext rawFile
             }
-            // Apply live SRT timestamp shift
             val shiftedFile = File(subtitleCacheDir, "shifted_${offsetMs}_${rawFile.name}")
             val shiftedContent = shiftSrtTimestamps(rawFile.readText(Charsets.UTF_8), offsetMs)
             shiftedFile.writeText(shiftedContent, Charsets.UTF_8)
             shiftedFile
         }.getOrNull()
+    }
+
+    /**
+     * Prunes downloaded subtitle files and metadata caches older than [maxAgeDays]
+     * or exceeding [maxTotalBytes] total disk usage (#20).
+     */
+    fun pruneSubtitleCache(
+        maxAgeDays: Int = 30,
+        maxTotalBytes: Long = 50L * 1024L * 1024L,
+        nowMs: Long = System.currentTimeMillis()
+    ): Int {
+        var deleted = 0
+        val maxAgeMs = maxAgeDays.toLong() * 86_400_000L
+        val dirsFiles = mutableListOf<File>()
+        subtitleCacheDir.listFiles()?.forEach { dirsFiles.add(it) }
+        context.cacheDir.listFiles { f -> f.name.startsWith("subs_") && f.name.endsWith(".json") }
+            ?.forEach { dirsFiles.add(it) }
+
+        val remaining = mutableListOf<File>()
+        for (f in dirsFiles) {
+            if (!f.isFile) continue
+            if (nowMs - f.lastModified() > maxAgeMs) {
+                if (f.delete()) deleted++
+            } else {
+                remaining.add(f)
+            }
+        }
+
+        var totalBytes = remaining.sumOf { it.length() }
+        if (totalBytes > maxTotalBytes) {
+            val oldestFirst = remaining.sortedBy { it.lastModified() }
+            for (f in oldestFirst) {
+                if (totalBytes <= maxTotalBytes) break
+                val len = f.length()
+                if (f.delete()) {
+                    totalBytes -= len
+                    deleted++
+                }
+            }
+        }
+        return deleted
     }
 
     private val SRT_TIME_LINE_REGEX = Regex(
@@ -213,9 +418,8 @@ class SubtitleService(private val context: Context) {
         if (!utf8.contains('\uFFFD')) {
             return utf8
         }
-        // Fallback for Arabic / Windows-1256 or Western Windows-1252
         return runCatching {
-            String(bytes, java.nio.charset.Charset.forName("windows-1256"))
+            String(bytes, Charset.forName("windows-1256"))
         }.getOrElse {
             String(bytes, Charsets.ISO_8859_1)
         }

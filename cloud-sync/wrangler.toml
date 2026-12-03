@@ -14,3 +14,6 @@ database_id = "d1d96b37-9099-4455-8428-954c322cfa37"
 [[r2_buckets]]
 binding = "PACKS"
 bucket_name = "streamvault-enrichments"
+
+[triggers]
+crons = ["0 3 * * *"]

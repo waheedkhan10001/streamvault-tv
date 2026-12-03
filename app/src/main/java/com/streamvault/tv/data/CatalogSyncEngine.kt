@@ -132,8 +132,12 @@ class CatalogSyncEngine(
 
         syncJob?.cancel()
         syncJob = scope.launch(importDispatcher) {
-            // Respect 1-Connection Playback Lock
-            if (prefs.isPlaybackActive.get() && !isManual) {
+            // Respect 1-Connection Playback Lock (even for manual sync while streaming)
+            if (prefs.isPlaybackActive.get()) {
+                _syncState.value = _syncState.value.copy(
+                    isSyncing = false,
+                    note = "Paused while video is playing"
+                )
                 return@launch
             }
             val importStartedAt = System.currentTimeMillis()
@@ -144,6 +148,7 @@ class CatalogSyncEngine(
                 var moviesDone = false
                 var seriesDone = false
                 var liveDone = false
+                var categoryFailedCount = 0
                 val prevMovies = db.countMediaOfType(MediaType.MOVIE)
                 val prevSeries = db.countMediaOfType(MediaType.SERIES)
                 val prevLive = db.countLiveChannels()
@@ -154,52 +159,94 @@ class CatalogSyncEngine(
                     lastSyncTimestamp = prefs.lastFullSyncTimestamp
                 )
 
+                if (creds.isM3uUrl) {
+                    val m3uStats = syncFromM3u(creds.normalizedServerUrl, isFirstSync, ctx, onCatalogUpdated)
+                    if (!prefs.isPlaybackActive.get() && (m3uStats.movies > 0 || m3uStats.series > 0 || m3uStats.live > 0)) {
+                        prefs.lastFullSyncTimestamp = System.currentTimeMillis()
+                    }
+                    val (enriched, total) = db.getEnrichmentCounts()
+                    _syncState.value = _syncState.value.copy(
+                        isSyncing = false,
+                        phase = "M3U Catalog Synced ($enriched / $total)",
+                        stage = "",
+                        enrichedCount = enriched,
+                        totalToEnrich = total,
+                        lastSyncTimestamp = prefs.lastFullSyncTimestamp,
+                        note = "${m3uStats.movies + m3uStats.series} VOD titles, ${m3uStats.live} Live channels imported.",
+                        errorMessage = null
+                    )
+                    startBackgroundTmdbEnrichment(onCatalogUpdated)
+                    return@launch
+                }
+
                 val baseUrl = "${creds.normalizedServerUrl}/player_api.php?username=${
                     URLEncoder.encode(creds.username, "UTF-8")
                 }&password=${URLEncoder.encode(creds.password, "UTF-8")}"
 
-                // 1. Fetch VOD Categories Map
-                _syncState.value = _syncState.value.copy(phase = "Loading Movie Categories...")
-                val vodCatMap = fetchCategoryMap("$baseUrl&action=get_vod_categories")
-
-                // 2. Movies: read and saved in small chunks (Adult / Extras are held back and saved last)
-                _syncState.value = _syncState.value.copy(phase = "Streaming Movies Catalog (Memory-Safe)...", stage = "Movies", processedItems = 0, estimatedTotal = 0)
-                val newMovies = streamAndSaveMedia(
-                    url = "$baseUrl&action=get_vod_streams",
-                    mediaType = MediaType.MOVIE,
-                    categoryMap = vodCatMap,
-                    markNew = !isFirstSync,
-                    ctx = ctx,
-                    stageLabel = "Movies"
-                )
-                moviesDone = true
-                onCatalogUpdated()
+                // 1 & 2. Movies: load category map first (retry; skip stage on failure so adult titles are never misclassified)
+                var newMovies = 0
+                if (!prefs.isPlaybackActive.get()) {
+                    _syncState.value = _syncState.value.copy(phase = "Loading Movie Categories...")
+                    val vodCatMap = fetchCategoryMap("$baseUrl&action=get_vod_categories")
+                    if (vodCatMap == null) {
+                        categoryFailedCount++
+                        DiagLog.add("Skipping Movies: category list failed to load")
+                    } else if (!prefs.isPlaybackActive.get()) {
+                        _syncState.value = _syncState.value.copy(phase = "Streaming Movies Catalog (Memory-Safe)...", stage = "Movies", processedItems = 0, estimatedTotal = 0)
+                        newMovies = streamAndSaveMedia(
+                            url = "$baseUrl&action=get_vod_streams",
+                            mediaType = MediaType.MOVIE,
+                            categoryMap = vodCatMap,
+                            markNew = !isFirstSync,
+                            ctx = ctx,
+                            stageLabel = "Movies"
+                        )
+                        moviesDone = true
+                        onCatalogUpdated()
+                    }
+                }
 
                 // 3. Series
                 var newSeries = 0
                 if (!prefs.isPlaybackActive.get()) {
-                    _syncState.value = _syncState.value.copy(phase = "Streaming TV Series Catalog...", stage = "Series", processedItems = 0, estimatedTotal = 0)
+                    _syncState.value = _syncState.value.copy(phase = "Loading Series Categories...")
                     val seriesCatMap = fetchCategoryMap("$baseUrl&action=get_series_categories")
-                    newSeries = streamAndSaveMedia(
-                        url = "$baseUrl&action=get_series",
-                        mediaType = MediaType.SERIES,
-                        categoryMap = seriesCatMap,
-                        markNew = !isFirstSync,
-                        ctx = ctx,
-                        stageLabel = "Series"
-                    )
-                    seriesDone = true
-                    _syncState.value = _syncState.value.copy(newlyAddedCount = newMovies + newSeries)
-                    onCatalogUpdated()
+                    if (seriesCatMap == null) {
+                        categoryFailedCount++
+                        DiagLog.add("Skipping Series: category list failed to load")
+                    } else if (!prefs.isPlaybackActive.get()) {
+                        _syncState.value = _syncState.value.copy(phase = "Streaming TV Series Catalog...", stage = "Series", processedItems = 0, estimatedTotal = 0)
+                        newSeries = streamAndSaveMedia(
+                            url = "$baseUrl&action=get_series",
+                            mediaType = MediaType.SERIES,
+                            categoryMap = seriesCatMap,
+                            markNew = !isFirstSync,
+                            ctx = ctx,
+                            stageLabel = "Series"
+                        )
+                        seriesDone = true
+                        _syncState.value = _syncState.value.copy(newlyAddedCount = newMovies + newSeries)
+                        onCatalogUpdated()
+                    }
                 }
 
                 // 4. Live TV
                 if (!prefs.isPlaybackActive.get()) {
-                    _syncState.value = _syncState.value.copy(phase = "Loading Live TV Channels...", stage = "Live TV", processedItems = 0, estimatedTotal = prevLive)
+                    _syncState.value = _syncState.value.copy(phase = "Loading Live TV Categories...")
                     val liveCatMap = fetchCategoryMap("$baseUrl&action=get_live_categories")
-                    streamAndSaveLiveChannels("$baseUrl&action=get_live_streams", liveCatMap, ctx.seenLiveStreams)
-                    liveDone = true
-                    onCatalogUpdated()
+                    if (liveCatMap == null) {
+                        categoryFailedCount++
+                        DiagLog.add("Skipping Live TV: category list failed to load")
+                    } else if (!prefs.isPlaybackActive.get()) {
+                        _syncState.value = _syncState.value.copy(phase = "Loading Live TV Channels...", stage = "Live TV", processedItems = 0, estimatedTotal = prevLive)
+                        streamAndSaveLiveChannels("$baseUrl&action=get_live_streams", liveCatMap, ctx.seenLiveStreams)
+                        liveDone = true
+                        onCatalogUpdated()
+                    }
+                }
+
+                if (!moviesDone && !seriesDone && !liveDone && categoryFailedCount > 0) {
+                    throw IllegalStateException("Could not load provider category lists. Try again later.")
                 }
 
                 // 4b. Adult and Extras titles come LAST
@@ -212,7 +259,7 @@ class CatalogSyncEngine(
                 if (moviesDone && MediaType.MOVIE !in ctx.unchanged) db.foldLooseDuplicates(MediaType.MOVIE)
                 if (seriesDone && MediaType.SERIES !in ctx.unchanged) db.foldLooseDuplicates(MediaType.SERIES)
                 var removedTitles = 0
-                var looksIncomplete = false
+                var looksIncomplete = categoryFailedCount > 0
                 // Safety: if the list is empty or far smaller than before, nothing is deleted
                 fun listLooksComplete(before: Int, nowListed: Int) = before == 0 || (nowListed > 0 && nowListed * 2 >= before)
                 if (moviesDone && MediaType.MOVIE !in ctx.unchanged) {
@@ -240,12 +287,14 @@ class CatalogSyncEngine(
                     if (merged > 0) DiagLog.add("Merged $merged listings of the same film into one card")
                     db.refreshStatistics()
                 }
-                prefs.lastFullSyncTimestamp = System.currentTimeMillis()
+                if (categoryFailedCount == 0 && !looksIncomplete && (moviesDone || seriesDone || liveDone) && !prefs.isPlaybackActive.get()) {
+                    prefs.lastFullSyncTimestamp = System.currentTimeMillis()
+                }
                 DiagLog.add("Provider refresh finished in ${(System.currentTimeMillis() - importStartedAt) / 1000} s (${newMovies + newSeries} new, $removedTitles removed)")
                 val (enriched, total) = db.getEnrichmentCounts()
                 _syncState.value = _syncState.value.copy(
                     isSyncing = false,
-                    phase = "Catalog Synced • Starting Background TMDB Enrichment ($enriched / $total)",
+                    phase = if (categoryFailedCount == 0 && !looksIncomplete) "Catalog Synced • Starting Background TMDB Enrichment ($enriched / $total)" else "Partial Sync Complete ($enriched / $total)",
                     stage = "",
                     enrichedCount = enriched,
                     totalToEnrich = total,
@@ -258,6 +307,8 @@ class CatalogSyncEngine(
                 // 5. Kick off Background 100% TMDB Enrichment Worker
                 startBackgroundTmdbEnrichment(onCatalogUpdated)
 
+            } catch (e: kotlinx.coroutines.CancellationException) {
+                throw e
             } catch (e: Throwable) {
                 // Throwable (not just Exception) so running out of memory is reported instead of closing the app
                 android.util.Log.e("StreamVault", "Catalog sync failed", e)
@@ -277,14 +328,26 @@ class CatalogSyncEngine(
         }
     }
 
-    private fun fetchCategoryMap(url: String): Map<String, String> {
-        val map = mutableMapOf<String, String>()
-        runCatching {
-            val req = Request.Builder().url(url).header("User-Agent", "StreamVaultTV/1.0").build()
-            httpClient.newCall(req).execute().use { resp ->
-                if (!resp.isSuccessful) return map
-                val bodyStr = resp.body?.string() ?: return map
+    private fun httpGetRaw(url: String): String? {
+        val req = Request.Builder().url(url).header("User-Agent", "StreamVaultTV/1.0").build()
+        return httpClient.newCall(req).execute().use { resp ->
+            if (!resp.isSuccessful) null else resp.body?.string()
+        }
+    }
+
+    internal fun fetchCategoryMapWithRetry(
+        url: String,
+        maxAttempts: Int = 3,
+        backoffMs: Long = 500L,
+        sleepFn: (Long) -> Unit = { Thread.sleep(it) },
+        fetchRaw: (String) -> String? = ::httpGetRaw
+    ): Map<String, String>? {
+        for (attempt in 1..maxAttempts) {
+            if (prefs.isPlaybackActive.get()) return null
+            val parsed = runCatching {
+                val bodyStr = fetchRaw(url) ?: return@runCatching null
                 val arr = JSONArray(bodyStr)
+                val map = mutableMapOf<String, String>()
                 for (i in 0 until arr.length()) {
                     val obj = arr.getJSONObject(i)
                     val id = obj.optString("category_id")
@@ -293,15 +356,165 @@ class CatalogSyncEngine(
                         map[id] = name
                     }
                 }
+                map
+            }.getOrNull()
+            if (parsed != null) return parsed
+            if (attempt < maxAttempts) {
+                runCatching { sleepFn(backoffMs * attempt) }
             }
         }
-        return map
+        return null
     }
+
+    private fun fetchCategoryMap(url: String): Map<String, String>? = fetchCategoryMapWithRetry(url)
 
     /**
      * Streams potentially huge JSON arrays (50,000+ movies) using JsonReader
      * and groups duplicate copies by dedupKey before batch-saving to SQLite.
      */
+    private data class M3uSyncStats(val movies: Int, val series: Int, val live: Int)
+
+    private fun syncFromM3u(
+        m3uUrl: String,
+        isFirstSync: Boolean,
+        ctx: ImportContext,
+        onCatalogUpdated: () -> Unit
+    ): M3uSyncStats {
+        var moviesCount = 0
+        var seriesCount = 0
+        var liveCount = 0
+        val moviesBatch = ArrayList<MediaItem>(250)
+        val seriesMap = LinkedHashMap<String, MutableList<Pair<M3uAndEpgImporter.M3uEntry, SeriesEpisode>>>()
+        val liveBatch = ArrayList<LiveChannel>(250)
+
+        fun flushMovies() {
+            if (moviesBatch.isEmpty()) return
+            db.upsertMediaBatch(moviesBatch.toList(), markNewIfInserted = !isFirstSync, mergeVersions = true)
+            moviesBatch.clear()
+        }
+        fun flushLive() {
+            if (liveBatch.isEmpty()) return
+            db.upsertLiveChannels(liveBatch.toList())
+            liveBatch.clear()
+        }
+
+        val req = Request.Builder().url(m3uUrl).header("User-Agent", "StreamVaultTV/1.0").build()
+        httpClient.newCall(req).execute().use { resp ->
+            if (!resp.isSuccessful) throw IllegalStateException("M3U server answered HTTP ${resp.code}")
+            val stream = resp.body?.byteStream() ?: return M3uSyncStats(0, 0, 0)
+            M3uAndEpgImporter.parseM3uStream(stream) { entry ->
+                if (!entry.isVod) {
+                    val chId = entry.tvgId.ifBlank { entry.streamUrl }
+                    val cat = entry.groupTitle.ifBlank { "General" }
+                    liveBatch.add(
+                        LiveChannel(
+                            streamId = entry.streamUrl,
+                            name = entry.title,
+                            logoUrl = entry.tvgLogo,
+                            categoryName = cat,
+                            epgChannelId = chId,
+                            addedTimestamp = System.currentTimeMillis() / 1000
+                        )
+                    )
+                    liveCount++
+                    if (liveBatch.size >= 250) flushLive()
+                } else if (entry.isSeries) {
+                    val showTitle = entry.seriesName.ifBlank { entry.title }
+                    val cat = entry.groupTitle.ifBlank { "Series" }
+                    val parsed = TitleParser.parse(showTitle, cat, 0)
+                    val stableKey = TitleParser.buildStableDedupKey(MediaType.SERIES, parsed.cleanTitle, parsed.year, 0)
+                    val ep = SeriesEpisode(
+                        episodeId = entry.streamUrl,
+                        seriesId = stableKey,
+                        seasonNumber = entry.seasonNumber.coerceAtLeast(1),
+                        episodeNumber = entry.episodeNumber.coerceAtLeast(1),
+                        title = entry.title,
+                        thumbnailUrl = entry.tvgLogo,
+                        containerExtension = entry.streamUrl.substringAfterLast('.', "mp4").substringBefore('?').ifBlank { "mp4" }
+                    )
+                    seriesMap.getOrPut(stableKey) { ArrayList() }.add(entry to ep)
+                } else {
+                    val cat = entry.groupTitle.ifBlank { "Movies" }
+                    val parsed = TitleParser.parse(entry.title, cat, 0)
+                    val stableKey = TitleParser.buildStableDedupKey(MediaType.MOVIE, parsed.cleanTitle, parsed.year, 0)
+                    val ext = entry.streamUrl.substringAfterLast('.', "mp4").substringBefore('?').ifBlank { "mp4" }
+                    val version = StreamVersion(
+                        streamId = entry.streamUrl,
+                        rawTitle = entry.title,
+                        languageTag = parsed.language,
+                        qualityTag = parsed.qualityBadges.joinToString(" "),
+                        subtitleTag = parsed.subtitleHint,
+                        containerExtension = ext,
+                        categoryId = "",
+                        categoryName = cat,
+                        addedTimestamp = System.currentTimeMillis() / 1000
+                    )
+                    val isVault = StreamVaultDatabase.checkIsAdult(parsed.cleanTitle, entry.title, cat, parsed.inferredGenres.joinToString(" ")) ||
+                        StreamVaultDatabase.checkIsExtra(cat)
+                    val mediaItem = MediaItem(
+                        dedupKey = stableKey,
+                        primaryStreamId = entry.streamUrl,
+                        mediaType = MediaType.MOVIE,
+                        cleanTitle = parsed.cleanTitle,
+                        rawTitle = entry.title,
+                        year = parsed.year,
+                        genres = parsed.inferredGenres,
+                        posterUrl = entry.tvgLogo,
+                        language = parsed.language,
+                        qualityBadges = parsed.qualityBadges,
+                        hasOnlineSubtitles = false,
+                        categoryName = cat,
+                        addedTimestamp = System.currentTimeMillis() / 1000,
+                        isAdult = isVault,
+                        versions = listOf(version)
+                    )
+                    if (isVault) ctx.vaultBuffer[stableKey] = mediaItem else moviesBatch.add(mediaItem)
+                    moviesCount++
+                    if (moviesBatch.size >= 250) flushMovies()
+                }
+            }
+        }
+        flushMovies()
+        flushLive()
+        if (seriesMap.isNotEmpty()) {
+            val seriesBatch = ArrayList<MediaItem>(seriesMap.size)
+            for ((stableKey, pairs) in seriesMap) {
+                val firstEntry = pairs.first().first
+                val cat = firstEntry.groupTitle.ifBlank { "Series" }
+                val showTitle = firstEntry.seriesName.ifBlank { firstEntry.title }
+                val parsed = TitleParser.parse(showTitle, cat, 0)
+                val seriesStreamId = stableKey
+                val isVault = StreamVaultDatabase.checkIsAdult(parsed.cleanTitle, showTitle, cat, parsed.inferredGenres.joinToString(" ")) ||
+                    StreamVaultDatabase.checkIsExtra(cat)
+                val showItem = MediaItem(
+                    dedupKey = stableKey,
+                    primaryStreamId = seriesStreamId,
+                    mediaType = MediaType.SERIES,
+                    cleanTitle = parsed.cleanTitle,
+                    rawTitle = showTitle,
+                    year = parsed.year,
+                    genres = parsed.inferredGenres,
+                    posterUrl = firstEntry.tvgLogo,
+                    language = parsed.language,
+                    qualityBadges = parsed.qualityBadges,
+                    hasOnlineSubtitles = false,
+                    categoryName = cat,
+                    addedTimestamp = System.currentTimeMillis() / 1000,
+                    isAdult = isVault
+                )
+                if (isVault) ctx.vaultBuffer[stableKey] = showItem else seriesBatch.add(showItem)
+                db.saveSeriesEpisodes(seriesStreamId, pairs.map { it.second.copy(seriesId = seriesStreamId) })
+                seriesCount++
+            }
+            for (chunk in seriesBatch.chunked(250)) {
+                db.upsertMediaBatch(chunk, markNewIfInserted = !isFirstSync, mergeVersions = true)
+            }
+        }
+        saveVaultBuffer(ctx, markNew = !isFirstSync)
+        onCatalogUpdated()
+        return M3uSyncStats(moviesCount, seriesCount, liveCount)
+    }
+
     private fun streamAndSaveMedia(
         url: String,
         mediaType: MediaType,
@@ -433,22 +646,23 @@ class CatalogSyncEngine(
                     addedTimestamp = addedTs
                 )
 
+                val stableKey = TitleParser.buildStableDedupKey(mediaType, parsed.cleanTitle, finalYear, 0)
                 seenStreams.add(streamId)
-                seenKeys.add(parsed.dedupKey)
+                seenKeys.add(stableKey)
                 val isVault = StreamVaultDatabase.checkIsAdult(parsed.cleanTitle, name, catName, combinedGenres.joinToString(" ")) ||
                     StreamVaultDatabase.checkIsExtra(catName)
                 val target: MutableMap<String, MediaItem> = if (isVault) ctx.vaultBuffer else dedupMap
-                val existing = target[parsed.dedupKey]
+                val existing = target[stableKey]
                 if (existing == null) {
-                    target[parsed.dedupKey] = MediaItem(
-                        dedupKey = parsed.dedupKey,
+                    target[stableKey] = MediaItem(
+                        dedupKey = stableKey,
                         primaryStreamId = streamId,
                         tmdbId = tmdbId,
                         mediaType = mediaType,
                         cleanTitle = parsed.cleanTitle,
                         rawTitle = name,
                         year = finalYear,
-                        rating = 0.0, // the IPTV provider's rating is not trusted; TMDB enrichment fills it
+                        rating = 0.0, // provider rating ignored; enriched later
                         genres = combinedGenres,
                         plot = plot,
                         cast = castStr.split(",").map { it.trim() }.filter { it.isNotBlank() },
@@ -459,28 +673,27 @@ class CatalogSyncEngine(
                         qualityBadges = parsed.qualityBadges,
                         hasEmbeddedSubtitles = parsed.subtitleHint.isNotBlank() || containerExt.equals("mkv", ignoreCase = true),
                         embeddedSubtitleLanguages = if (parsed.subtitleHint.isNotBlank()) listOf("English") else emptyList(),
-                        hasOnlineSubtitles = true,
+                        hasOnlineSubtitles = false,
                         categoryId = categoryId,
                         categoryName = catName,
                         addedTimestamp = addedTs,
-                        isEnriched = false,   // provider text is only a fallback: every title still gets its TMDB rating, age rating and cast
+                        isEnriched = false,
                         versions = listOf(version)
                     )
                 } else {
-                    // Merge duplicate stream version onto the same unified Netflix card!
                     val mergedQualities = (existing.qualityBadges + parsed.qualityBadges).distinct()
                     val mergedGenres = (existing.genres + combinedGenres).distinct()
-                    val mergedVersions = existing.versions + version
+                    val sortedVersions = PrintRanker.sortVersions(existing.versions + version)
                     val bestPoster = if (existing.posterUrl.isNotBlank()) existing.posterUrl else poster
-                    val bestRating = existing.rating   // the IPTV provider's own rating is never used (TMDB fills it later)
                     val bestAdded = maxOf(existing.addedTimestamp, addedTs)
-                    target[parsed.dedupKey] = existing.copy(
+                    target[stableKey] = existing.copy(
+                        primaryStreamId = sortedVersions.first().streamId,
                         qualityBadges = mergedQualities,
                         genres = mergedGenres,
                         posterUrl = bestPoster,
-                        rating = bestRating,
+                        rating = existing.rating,
                         addedTimestamp = bestAdded,
-                        versions = mergedVersions,
+                        versions = sortedVersions,
                         plot = existing.plot.ifBlank { plot },
                         cast = if (existing.cast.isNotEmpty()) existing.cast else castStr.split(",").map { it.trim() }.filter { it.isNotBlank() },
                         director = existing.director.ifBlank { director },
@@ -668,6 +881,8 @@ class CatalogSyncEngine(
 
     /** Where the installed pack's database is (set by the app once the pack is ready); null while no pack is installed. */
     @Volatile var packDbProvider: (() -> java.io.File?)? = null
+    @Volatile var packDeltaRunner: ((StreamVaultDatabase) -> Int)? = null
+    @Volatile var foregroundNotifier: ((Boolean, String) -> Unit)? = null
 
     /**
      * Fills the catalog with details, ratings, age ratings and posters from the installed pack.
@@ -681,48 +896,62 @@ class CatalogSyncEngine(
                 DiagLog.add("Content pack not installed yet: details will be filled in once it is")
                 return@launch
             }
-            // First time this pack is applied: every title goes through it once, so nothing keeps older details, ratings or age ratings
-            // The "reset" is done ONCE and remembered before filling starts, so a restart or power cut keeps the progress
-            val requeueKey = "pack_requeued_v2_${packDb.lastModified()}"
-            if (!prefs.getFlag(packFlagKey(packDb)) && !prefs.getFlag(requeueKey)) {
-                if (runCatching { db.requeueAllForPack() }.isSuccess) prefs.setFlag(requeueKey)
-            }
-            var (fillDone, fillTotal) = db.getEnrichmentCounts()
-            val fillStart = System.currentTimeMillis()
-            var lastDone = fillDone
-            val result = runCatching {
-                PackApplier(db, packDb).applyAll(
-                    isActive = { isActive },
-                    shouldPause = { prefs.msSinceUiActivity() < 2500L || prefs.isPlaybackActive.get() },
-                    onProgress = { n ->
-                        // counted in memory: no row counting while filling
-                        fillDone = minOf(fillDone + n, fillTotal)
-                        db.setEnrichmentCountsCache(fillDone, fillTotal)
-                        _syncState.value = _syncState.value.copy(
-                            phase = "Enriching details and ratings ($fillDone of $fillTotal)", enrichedCount = fillDone, totalToEnrich = fillTotal
-                        )
-                        onProgress()
-                    }
-                )
-            }.onFailure { DiagLog.add("Applying the content pack failed: ${it.message}") }.getOrNull()
-            DiagLog.add("Fill speed: ${fillDone - lastDone} titles in ${(System.currentTimeMillis() - fillStart) / 1000} s")
-            val (enriched, total) = db.getEnrichmentCounts()
-            db.setEnrichmentCountsCache(enriched, total)
-            _syncState.value = _syncState.value.copy(
-                phase = "100% Catalog Enriched ($enriched Titles Ready)",
-                enrichedCount = enriched,
-                totalToEnrich = total
-            )
-            if (result != null) {
-                runCatching {
-                    val merged = db.foldSameTmdbTitles()
-                    if (merged > 0) DiagLog.add("Merged $merged listings of the same film into one card")
-                    db.refreshStatistics()
+            foregroundNotifier?.invoke(true, "Applying catalog details...")
+            try {
+                // First time this pack is applied: every title goes through it once, so nothing keeps older details, ratings or age ratings
+                // The "reset" is done ONCE and remembered before filling starts, so a restart or power cut keeps the progress
+                val requeueKey = "pack_requeued_v2_${packDb.lastModified()}"
+                if (!prefs.getFlag(packFlagKey(packDb)) && !prefs.getFlag(requeueKey)) {
+                    if (runCatching { db.requeueAllForPack() }.isSuccess) prefs.setFlag(requeueKey)
                 }
+                var (fillDone, fillTotal) = db.getEnrichmentCounts()
+                val fillStart = System.currentTimeMillis()
+                var lastDone = fillDone
+                val result = runCatching {
+                    PackApplier(db, packDb).applyAll(
+                        isActive = { isActive },
+                        shouldPause = { prefs.msSinceUiActivity() < 2500L || prefs.isPlaybackActive.get() },
+                        onProgress = { n ->
+                            fillDone = minOf(fillDone + n, fillTotal)
+                            db.setEnrichmentCountsCache(fillDone, fillTotal)
+                            _syncState.value = _syncState.value.copy(
+                                phase = "Enriching details and ratings ($fillDone of $fillTotal)", enrichedCount = fillDone, totalToEnrich = fillTotal
+                            )
+                            onProgress()
+                        }
+                    )
+                }.onFailure {
+                    if (it is kotlinx.coroutines.CancellationException) throw it
+                    DiagLog.add("Applying the content pack failed: ${it.message}")
+                }.getOrNull()
+                DiagLog.add("Fill speed: ${fillDone - lastDone} titles in ${(System.currentTimeMillis() - fillStart) / 1000} s")
+                val (enriched, total) = db.getEnrichmentCounts()
+                db.setEnrichmentCountsCache(enriched, total)
+                val fullyCompleted = result != null && isActive && (total == 0 || enriched >= total)
+                _syncState.value = _syncState.value.copy(
+                    phase = if (fullyCompleted) "100% Catalog Enriched ($enriched Titles Ready)" else "Catalog Details Progress ($enriched / $total)",
+                    enrichedCount = enriched,
+                    totalToEnrich = total
+                )
+                if (result != null) {
+                    runCatching {
+                        val merged = db.foldSameTmdbTitles()
+                        if (merged > 0) DiagLog.add("Merged $merged listings of the same film into one card")
+                        db.refreshStatistics()
+                    }
+                    if (isActive && !prefs.isPlaybackActive.get()) {
+                        runCatching {
+                            val deltaApplied = packDeltaRunner?.invoke(db) ?: 0
+                            if (deltaApplied > 0) DiagLog.add("Applied $deltaApplied incremental catalog updates")
+                        }
+                    }
+                    if (fullyCompleted) prefs.setFlag(packFlagKey(packDb))
+                    DiagLog.add("Content pack applied: ${result.applied} titles filled, ${result.unmatched} not in the pack")
+                }
+                onProgress()
+            } finally {
+                foregroundNotifier?.invoke(false, "")
             }
-            if (result != null) prefs.setFlag(packFlagKey(packDb))
-            if (result != null) DiagLog.add("Content pack applied: ${result.applied} titles filled, ${result.unmatched} not in the pack")
-            onProgress()
         }
     }
 
@@ -1001,10 +1230,11 @@ class CatalogSyncEngine(
             val cloudBase = prefs.getCloudSyncBaseUrl()
             val useWorkerProxy = apiKey.isBlank() || apiKey == XtreamCredentials.DEFAULT_TMDB_KEY
 
-            // Step 1: If no TMDB ID was supplied by IPTV vendor, search TMDB by cleanTitle + year
+            var matchConfidence = if (resolvedTmdbId > 0) TmdbMatcher.CONF_HIGH else TmdbMatcher.CONF_UNMATCHED
+            // Step 1: Search TMDB and score top candidates instead of blindly picking index 0 (#34)
             if (resolvedTmdbId <= 0) {
                 val q = URLEncoder.encode(item.cleanTitle, "UTF-8")
-                val yearParam = if (item.year > 1900) {
+                val yearParam = if (item.year > 1888) {
                     if (item.mediaType == MediaType.SERIES) "&first_air_date_year=${item.year}" else "&year=${item.year}"
                 } else ""
                 val searchUrl = if (useWorkerProxy) {
@@ -1018,28 +1248,46 @@ class CatalogSyncEngine(
                 }
                 httpClient.newCall(reqBuilder.build()).execute().use { resp ->
                     if (resp.code == 429) {
-                        Thread.sleep(1200) // Respect rate limit backoff
+                        Thread.sleep(1200)
                         return false
                     }
                     if (!resp.isSuccessful) return false
                     val json = JSONObject(resp.body?.string() ?: "{}")
                     val results = json.optJSONArray("results")
                     if (results != null && results.length() > 0) {
-                        val first = results.getJSONObject(0)
-                        resolvedTmdbId = first.optInt("id", 0)
+                        val candidates = ArrayList<TmdbMatcher.MatchCandidate>(minOf(10, results.length()))
+                        for (i in 0 until minOf(10, results.length())) {
+                            val r = results.getJSONObject(i)
+                            candidates.add(
+                                TmdbMatcher.MatchCandidate(
+                                    tmdbId = r.optInt("id", 0),
+                                    title = r.optString("title").ifBlank { r.optString("name") },
+                                    originalTitle = r.optString("original_title").ifBlank { r.optString("original_name") },
+                                    releaseDate = r.optString("release_date").ifBlank { r.optString("first_air_date") },
+                                    popularity = r.optDouble("popularity", 0.0),
+                                    voteCount = r.optInt("vote_count", 0),
+                                    isAdult = r.optBoolean("adult", false)
+                                )
+                            )
+                        }
+                        val best = TmdbMatcher.pickBestCandidate(item.cleanTitle, item.year, candidates)
+                        if (best != null) {
+                            resolvedTmdbId = best.tmdbId
+                            matchConfidence = best.confidence
+                        }
                     }
                 }
             }
 
             if (resolvedTmdbId <= 0) {
-                // Mark enriched with inferred genres so we don't loop infinitely
+                // Keep cleaned title, provider poster, category genres, and zero rating; mark unmatched for retry
                 db.updateEnrichedMetadata(
                     dedupKey = item.dedupKey,
                     tmdbId = 0,
                     imdbId = item.imdbId,
                     year = item.year,
-                    rating = item.rating,
-                    voteCount = item.voteCount,
+                    rating = 0.0,
+                    voteCount = 0,
                     genres = item.genres.ifEmpty { listOf("General") },
                     plot = item.plot,
                     cast = item.cast,
@@ -1051,7 +1299,8 @@ class CatalogSyncEngine(
                     hasEmbeddedSubs = item.hasEmbeddedSubtitles,
                     embeddedSubLangs = item.embeddedSubtitleLanguages,
                     embeddedAudioLangs = item.embeddedAudioLanguages,
-                    certification = item.certification
+                    certification = item.certification,
+                    confidence = TmdbMatcher.CONF_UNMATCHED
                 )
                 return false
             }
@@ -1073,7 +1322,7 @@ class CatalogSyncEngine(
                 }
                 if (!resp.isSuccessful) return false
                 val obj = JSONObject(resp.body?.string() ?: "{}")
-                return applyTmdbDetail(item, obj, endpointType, resolvedTmdbId)
+                return applyTmdbDetail(item, obj, endpointType, resolvedTmdbId, matchConfidence)
             }
         } catch (_: Exception) {
             false
@@ -1116,7 +1365,7 @@ class CatalogSyncEngine(
     }
 
     /** Turns one TMDB detail answer (full, or the slim copy kept in the shared cloud cache) into the stored title details. */
-    private fun applyTmdbDetail(item: MediaItem, obj: JSONObject, endpointType: String, resolvedTmdbId: Int): Boolean {
+    private fun applyTmdbDetail(item: MediaItem, obj: JSONObject, endpointType: String, resolvedTmdbId: Int, confidence: Int = TmdbMatcher.CONF_HIGH): Boolean {
 
         val plot = obj.optString("overview", item.plot)
         val voteCount = obj.optInt("vote_count", item.voteCount)
@@ -1221,7 +1470,9 @@ class CatalogSyncEngine(
             hasEmbeddedSubs = item.hasEmbeddedSubtitles,
             embeddedSubLangs = item.embeddedSubtitleLanguages,
             embeddedAudioLangs = item.embeddedAudioLanguages,
-            certification = certification
+            certification = certification,
+            confidence = confidence,
+            ratingSource = "T"
         )
         return true
     }
@@ -1271,6 +1522,9 @@ class CatalogSyncEngine(
      * Auto-refreshes Series Episodes from the IPTV server when the user opens a Series detail page.
      */
     suspend fun fetchSeriesEpisodesOnDemand(seriesItem: MediaItem): List<SeriesEpisode> = withContext(Dispatchers.IO) {
+        if (prefs.isPlaybackActive.get()) {
+            return@withContext db.getSeriesEpisodes(seriesItem.primaryStreamId)
+        }
         val creds = prefs.loadCredentials()
         if (!creds.isConfigured) {
             return@withContext db.getSeriesEpisodes(seriesItem.primaryStreamId)
@@ -1588,8 +1842,5 @@ class CatalogSyncEngine(
  */
 fun weightedRating(average: Double, votes: Int): Double {
     if (votes < 10 || average <= 0.0) return 0.0
-    val m = 100.0
-    val c = 6.4
-    val wr = (votes / (votes + m)) * average + (m / (votes + m)) * c
-    return Math.round(wr * 10.0) / 10.0
+    return TmdbMatcher.bayesianSortScore(average, votes, 6.4, 500)
 }
