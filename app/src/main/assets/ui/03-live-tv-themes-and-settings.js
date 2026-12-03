@@ -749,8 +749,15 @@ async function refreshAppStatus() {
 async function refreshSyncStatusOnly() {
   try {
     const r = await fetch('/api/sync/status');
-    if (r && r.ok) { const j = await r.json(); if (j && j.syncStatus) appStatus = Object.assign({}, appStatus || {}, { syncStatus: j.syncStatus }); }
+    if (r && r.ok) {
+      const j = await r.json();
+      if (j && j.syncStatus) {
+        appStatus = Object.assign({}, appStatus || {}, { syncStatus: j.syncStatus });
+        return true;
+      }
+    }
   } catch (_) {}
+  return false;
 }
 
 async function loadPlaylistsData() {
@@ -778,9 +785,9 @@ function watchPlaylistStatus() {
   if (playlistStatusTimer) clearInterval(playlistStatusTimer);
   playlistStatusTimer = setInterval(async () => {
     if (currentTab !== 'SETTINGS' || !document.querySelector('[data-pl-badge]')) { clearInterval(playlistStatusTimer); playlistStatusTimer = null; return; }
-    await refreshSyncStatusOnly();
+    const gotLight = await refreshSyncStatusOnly();
     const syncNow = (appStatus && appStatus.syncStatus) || {};
-    if (!syncNow.isSyncing) await refreshAppStatus();
+    if (!gotLight || !syncNow.isSyncing) await refreshAppStatus();
     let anySyncing = false;
     document.querySelectorAll('[data-pl-badge]').forEach(el => {
       const pl = cachedPlaylists.find(p => p.playlist_id === el.getAttribute('data-pl-badge'));
