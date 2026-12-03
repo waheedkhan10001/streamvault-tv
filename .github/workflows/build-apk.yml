@@ -6,6 +6,11 @@ on:
   pull_request:
     branches: [ "main", "master", "standalone-accounts" ]
   workflow_dispatch:
+    inputs:
+      cloudBase:
+        description: 'Optional override for BuildConfig.CLOUD_BASE_URL (leave blank for production)'
+        required: false
+        default: ''
 
 jobs:
   build:
@@ -79,9 +84,14 @@ jobs:
           KEYSTORE_PASSWORD: ${{ secrets.KEYSTORE_PASSWORD }}
           KEY_ALIAS: ${{ secrets.KEY_ALIAS }}
           KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
+          CLOUD_BASE: ${{ inputs.cloudBase }}
         run: |
           chmod +x ./gradlew || true
-          ./gradlew assembleDebug assembleRelease --no-daemon
+          CLOUD_ARG=""
+          if [ -n "$CLOUD_BASE" ]; then
+            CLOUD_ARG="-PcloudBase=$CLOUD_BASE"
+          fi
+          ./gradlew assembleDebug assembleRelease $CLOUD_ARG --no-daemon
 
       - name: Upload Debug APK
         uses: actions/upload-artifact@v4

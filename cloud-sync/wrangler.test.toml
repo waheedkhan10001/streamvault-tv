@@ -18,7 +18,7 @@ compatibility_date = "2024-04-01"
 [[d1_databases]]
 binding = "DB"
 database_name = "streamvault-db-test"
-database_id = "REPLACE_WITH_TEST_D1_ID"
+database_id = "44503c13-62fe-4c0a-a6fc-1b6e9db36c49"
 
 [[r2_buckets]]
 binding = "PACKS"

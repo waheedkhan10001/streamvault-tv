@@ -366,7 +366,6 @@ async function validateSessionInBackground(token) {
       }
     }
   } catch (err) {
-    console.log('[Auth] Background validation offline, allowing cached session');
   }
 }
 

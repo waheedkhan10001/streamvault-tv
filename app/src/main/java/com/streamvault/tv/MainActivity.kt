@@ -349,6 +349,18 @@ class MainActivity : Activity() {
         syncEngine.cacheDir = cacheDir
         apiRouter = com.streamvault.tv.data.AppApiRouter(this, db, prefs, syncEngine)
         syncEngine.packDbProvider = { apiRouter.packManager.takeIf { it.isReady() }?.dbFile }
+        syncEngine.foregroundNotifier = { active, msg ->
+            if (active) com.streamvault.tv.data.PackSyncForegroundService.start(this, msg)
+            else com.streamvault.tv.data.PackSyncForegroundService.stop(this)
+        }
+        syncEngine.packDeltaRunner = { d ->
+            val since = prefs.getString("last_pack_delta_ms").toLongOrNull() ?: 0L
+            val applied = apiRouter.packManager.fetchAndApplyDelta(d, since)
+            if (applied >= 0 && prefs.hasActiveSession()) {
+                prefs.putString("last_pack_delta_ms", System.currentTimeMillis().toString())
+            }
+            applied
+        }
         // The screen comes first: the catalogue refresh / fill starts a few seconds later, on its own thread
         Thread({
             runCatching {

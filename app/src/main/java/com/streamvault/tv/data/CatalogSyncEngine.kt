@@ -881,6 +881,8 @@ class CatalogSyncEngine(
 
     /** Where the installed pack's database is (set by the app once the pack is ready); null while no pack is installed. */
     @Volatile var packDbProvider: (() -> java.io.File?)? = null
+    @Volatile var packDeltaRunner: ((StreamVaultDatabase) -> Int)? = null
+    @Volatile var foregroundNotifier: ((Boolean, String) -> Unit)? = null
 
     /**
      * Fills the catalog with details, ratings, age ratings and posters from the installed pack.
@@ -894,51 +896,62 @@ class CatalogSyncEngine(
                 DiagLog.add("Content pack not installed yet: details will be filled in once it is")
                 return@launch
             }
-            // First time this pack is applied: every title goes through it once, so nothing keeps older details, ratings or age ratings
-            // The "reset" is done ONCE and remembered before filling starts, so a restart or power cut keeps the progress
-            val requeueKey = "pack_requeued_v2_${packDb.lastModified()}"
-            if (!prefs.getFlag(packFlagKey(packDb)) && !prefs.getFlag(requeueKey)) {
-                if (runCatching { db.requeueAllForPack() }.isSuccess) prefs.setFlag(requeueKey)
-            }
-            var (fillDone, fillTotal) = db.getEnrichmentCounts()
-            val fillStart = System.currentTimeMillis()
-            var lastDone = fillDone
-            val result = runCatching {
-                PackApplier(db, packDb).applyAll(
-                    isActive = { isActive },
-                    shouldPause = { prefs.msSinceUiActivity() < 2500L || prefs.isPlaybackActive.get() },
-                    onProgress = { n ->
-                        fillDone = minOf(fillDone + n, fillTotal)
-                        db.setEnrichmentCountsCache(fillDone, fillTotal)
-                        _syncState.value = _syncState.value.copy(
-                            phase = "Enriching details and ratings ($fillDone of $fillTotal)", enrichedCount = fillDone, totalToEnrich = fillTotal
-                        )
-                        onProgress()
-                    }
-                )
-            }.onFailure {
-                if (it is kotlinx.coroutines.CancellationException) throw it
-                DiagLog.add("Applying the content pack failed: ${it.message}")
-            }.getOrNull()
-            DiagLog.add("Fill speed: ${fillDone - lastDone} titles in ${(System.currentTimeMillis() - fillStart) / 1000} s")
-            val (enriched, total) = db.getEnrichmentCounts()
-            db.setEnrichmentCountsCache(enriched, total)
-            val fullyCompleted = result != null && isActive && (total == 0 || enriched >= total)
-            _syncState.value = _syncState.value.copy(
-                phase = if (fullyCompleted) "100% Catalog Enriched ($enriched Titles Ready)" else "Catalog Details Progress ($enriched / $total)",
-                enrichedCount = enriched,
-                totalToEnrich = total
-            )
-            if (result != null) {
-                runCatching {
-                    val merged = db.foldSameTmdbTitles()
-                    if (merged > 0) DiagLog.add("Merged $merged listings of the same film into one card")
-                    db.refreshStatistics()
+            foregroundNotifier?.invoke(true, "Applying catalog details...")
+            try {
+                // First time this pack is applied: every title goes through it once, so nothing keeps older details, ratings or age ratings
+                // The "reset" is done ONCE and remembered before filling starts, so a restart or power cut keeps the progress
+                val requeueKey = "pack_requeued_v2_${packDb.lastModified()}"
+                if (!prefs.getFlag(packFlagKey(packDb)) && !prefs.getFlag(requeueKey)) {
+                    if (runCatching { db.requeueAllForPack() }.isSuccess) prefs.setFlag(requeueKey)
                 }
-                if (fullyCompleted) prefs.setFlag(packFlagKey(packDb))
-                DiagLog.add("Content pack applied: ${result.applied} titles filled, ${result.unmatched} not in the pack")
+                var (fillDone, fillTotal) = db.getEnrichmentCounts()
+                val fillStart = System.currentTimeMillis()
+                var lastDone = fillDone
+                val result = runCatching {
+                    PackApplier(db, packDb).applyAll(
+                        isActive = { isActive },
+                        shouldPause = { prefs.msSinceUiActivity() < 2500L || prefs.isPlaybackActive.get() },
+                        onProgress = { n ->
+                            fillDone = minOf(fillDone + n, fillTotal)
+                            db.setEnrichmentCountsCache(fillDone, fillTotal)
+                            _syncState.value = _syncState.value.copy(
+                                phase = "Enriching details and ratings ($fillDone of $fillTotal)", enrichedCount = fillDone, totalToEnrich = fillTotal
+                            )
+                            onProgress()
+                        }
+                    )
+                }.onFailure {
+                    if (it is kotlinx.coroutines.CancellationException) throw it
+                    DiagLog.add("Applying the content pack failed: ${it.message}")
+                }.getOrNull()
+                DiagLog.add("Fill speed: ${fillDone - lastDone} titles in ${(System.currentTimeMillis() - fillStart) / 1000} s")
+                val (enriched, total) = db.getEnrichmentCounts()
+                db.setEnrichmentCountsCache(enriched, total)
+                val fullyCompleted = result != null && isActive && (total == 0 || enriched >= total)
+                _syncState.value = _syncState.value.copy(
+                    phase = if (fullyCompleted) "100% Catalog Enriched ($enriched Titles Ready)" else "Catalog Details Progress ($enriched / $total)",
+                    enrichedCount = enriched,
+                    totalToEnrich = total
+                )
+                if (result != null) {
+                    runCatching {
+                        val merged = db.foldSameTmdbTitles()
+                        if (merged > 0) DiagLog.add("Merged $merged listings of the same film into one card")
+                        db.refreshStatistics()
+                    }
+                    if (isActive && !prefs.isPlaybackActive.get()) {
+                        runCatching {
+                            val deltaApplied = packDeltaRunner?.invoke(db) ?: 0
+                            if (deltaApplied > 0) DiagLog.add("Applied $deltaApplied incremental catalog updates")
+                        }
+                    }
+                    if (fullyCompleted) prefs.setFlag(packFlagKey(packDb))
+                    DiagLog.add("Content pack applied: ${result.applied} titles filled, ${result.unmatched} not in the pack")
+                }
+                onProgress()
+            } finally {
+                foregroundNotifier?.invoke(false, "")
             }
-            onProgress()
         }
     }
 

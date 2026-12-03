@@ -729,7 +729,6 @@ window.lockParentalControls = async function() {
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ action: 'lock' })
     });
-    console.log('[PARENTAL] Session re-locked on app background/standby');
     if (appStatus && appStatus.parentalControl) {
       appStatus.parentalControl.isLocked = true;
       appStatus.parentalControl.showAdult = false;

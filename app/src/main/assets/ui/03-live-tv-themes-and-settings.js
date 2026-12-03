@@ -14,12 +14,38 @@ async function loadLiveTv(vp, navSeq = undefined) {
                value="${escapeHtml(currentLiveSearch)}"
                placeholder="Search channels by name or sport"
                oninput="onLiveSearchInput(this.value)" />
+        <button id="btnRefreshEpg" tabindex="0" class="btn-secondary tv-focusable" style="white-space:nowrap;padding:0 14px;" onclick="refreshLiveEpg()">↻ EPG</button>
       </div>
       <div class="live-tab-bar" id="liveTabBar">Loading tabs...</div>
       <div class="live-grid" id="liveGrid">Loading channels...</div>
     </div>
   `;
   await fetchLiveChannels(true, false, navSeq);
+}
+
+async function refreshLiveEpg() {
+  playNavSound();
+  const btn = document.getElementById('btnRefreshEpg');
+  if (btn) { btn.disabled = true; btn.innerText = '⟳ EPG...'; }
+  try {
+    const res = await fetch('/api/epg/refresh', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: '{}'
+    });
+    const d = await res.json().catch(() => ({}));
+    if (res.ok && d.ok) {
+      showToast(`✓ TV guide updated (${Number(d.channelsUpdated || 0)} channels)`);
+      await fetchLiveChannels(false, false);
+    } else {
+      showToast(d.error || 'Could not update TV guide');
+    }
+  } catch (e) {
+    showToast('TV guide update failed');
+  } finally {
+    const b = document.getElementById('btnRefreshEpg');
+    if (b) { b.disabled = false; b.innerText = '↻ EPG'; }
+  }
 }
 
 function onLiveSearchInput(val) {
@@ -54,6 +80,8 @@ function renderLiveChannelCardsHtml(channels) {
             ${renderChannelBadge(ch)}
             <div class="channel-info">
               <div class="channel-name" title="${escapeHtml(ch.name)}">${escapeHtml(ch.name)}</div>
+              ${ch.currentProgram ? `<div style="font-size:11px;color:var(--text-muted);margin-top:2px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;max-width:260px;">Now: ${escapeHtml(ch.currentProgram)}${ch.currentProgramTime ? ' (' + escapeHtml(ch.currentProgramTime) + ')' : ''}</div>` : ''}
+              ${ch.nextProgram ? `<div style="font-size:10px;color:var(--text-muted);opacity:0.8;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;max-width:260px;">Next: ${escapeHtml(ch.nextProgram)}</div>` : ''}
               <div style="display:flex;gap:6px;align-items:center;margin-top:4px;">
                 <span class="badge-genre" style="font-size:10px;padding:1px 6px;">${escapeHtml((ch.categoryName || 'General').replace(/^[\.\s…\-–—\|]+$/, '') || 'General')}</span>
                 <span class="badge-quality" style="font-size:9px;padding:1px 4px;">LIVE</span>
@@ -686,7 +714,7 @@ function playlistLiveStatus(pl) {
   const isOnThisTv = creds.serverUrl && norm(creds.serverUrl) === norm(pl.server_url) && creds.username === pl.username;
   if (!pl.isEnabled) return { status: 'disabled', error: '' };
   if (!isOnThisTv) return { status: pl.status === 'working' || pl.status === 'syncing' || pl.status === 'failed' ? pl.status : 'waiting', error: '' };
-  if (sync.isSyncing) return { status: 'syncing', error: '', phase: sync.phase || '' };
+  if (sync.isSyncing) return { status: 'syncing', error: '', phase: sync.phase || '', stage: sync.stage || '' };
   if (sync.error) return { status: 'failed', error: String(sync.error) };
   if ((appStatus.totalCatalogCount || 0) > 0) return { status: 'working', error: '' };
   return { status: 'waiting', error: '' };
@@ -694,7 +722,7 @@ function playlistLiveStatus(pl) {
 
 function playlistBadge(live) {
   if (live.status === 'working') return { cls: 'badge-status-working', text: '✓ Working' };
-  if (live.status === 'syncing') return { cls: 'badge-status-syncing', text: '⟳ Loading catalog…' };
+  if (live.status === 'syncing') return { cls: 'badge-status-syncing', text: live.stage ? `⟳ Loading catalog (${live.stage})…` : '⟳ Loading catalog…' };
   if (live.status === 'failed') return { cls: 'badge-status-failed', text: '⚠ Failed' };
   if (live.status === 'disabled') return { cls: 'badge-status-syncing', text: 'Off' };
   return { cls: 'badge-status-syncing', text: 'Not loaded yet' };
@@ -750,7 +778,9 @@ function watchPlaylistStatus() {
   if (playlistStatusTimer) clearInterval(playlistStatusTimer);
   playlistStatusTimer = setInterval(async () => {
     if (currentTab !== 'SETTINGS' || !document.querySelector('[data-pl-badge]')) { clearInterval(playlistStatusTimer); playlistStatusTimer = null; return; }
-    await refreshAppStatus();
+    await refreshSyncStatusOnly();
+    const syncNow = (appStatus && appStatus.syncStatus) || {};
+    if (!syncNow.isSyncing) await refreshAppStatus();
     let anySyncing = false;
     document.querySelectorAll('[data-pl-badge]').forEach(el => {
       const pl = cachedPlaylists.find(p => p.playlist_id === el.getAttribute('data-pl-badge'));
@@ -820,6 +850,11 @@ function closePlaylistModal() {
   if (modal) modal.style.display = 'none';
 }
 
+function isM3uServerUrl(u) {
+  const s = String(u || '').trim().toLowerCase();
+  return s.endsWith('.m3u') || s.endsWith('.m3u8') || s.includes('type=m3u');
+}
+
 async function handleSavePlaylistSubmit(e) {
   if (e) e.preventDefault();
   const editId = document.getElementById('playlistModalEditId').value;
@@ -828,15 +863,16 @@ async function handleSavePlaylistSubmit(e) {
   const username = document.getElementById('inpPlaylistUser').value.trim();
   const password = document.getElementById('inpPlaylistPass').value;
   const statusMsg = document.getElementById('playlistModalStatusMsg');
+  const isM3u = isM3uServerUrl(serverUrl);
 
-  if (!serverUrl || !username) {
+  if (!serverUrl || (!isM3u && !username)) {
     if (statusMsg) {
       statusMsg.style.color = '#EF4444';
-      statusMsg.innerText = 'Server URL and username are required';
+      statusMsg.innerText = isM3u ? 'Server URL is required' : 'Server URL and username are required';
     }
     return;
   }
-  if (!editId && !password) {
+  if (!isM3u && !editId && !password) {
     if (statusMsg) {
       statusMsg.style.color = '#EF4444';
       statusMsg.innerText = 'Password is required for new playlist';
@@ -853,9 +889,11 @@ async function handleSavePlaylistSubmit(e) {
     const existing = editId ? cachedPlaylists.find(p => p.playlist_id === editId) : null;
     const oldPlaylists = (!editId && cachedPlaylists.length) ? cachedPlaylists.slice() : [];
     const checkPass = password || (existing && existing.password) || '';
+    const effectiveUser = username || (isM3u ? 'm3u' : '');
+    const effectiveCloudPass = checkPass || (isM3u ? 'm3u' : '');
 
     // Check the new IPTV login BEFORE removing the existing playlist or catalog
-    if (checkPass) {
+    if (checkPass || isM3u) {
       const vRes = await fetch('/api/verify-credentials', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
@@ -875,8 +913,9 @@ async function handleSavePlaylistSubmit(e) {
 
     const method = editId ? 'PUT' : 'POST';
     const url = editId ? `/api/playlists/${encodeURIComponent(editId)}` : '/api/playlists';
-    const payload = { name, serverUrl, username };
+    const payload = { name, serverUrl, username: effectiveUser };
     if (password) payload.password = password;
+    else if (isM3u && !editId) payload.password = effectiveCloudPass;
 
     const res = await fetch(url, {
       method,
@@ -886,10 +925,10 @@ async function handleSavePlaylistSubmit(e) {
     const d = await res.json();
     if (d.success || d.ok) {
       // The cloud keeps the record; this TV needs the login too so it can download the titles
-      const toTv = { name, serverUrl, username, password: checkPass };
+      const toTv = { name, serverUrl, username: effectiveUser, password: checkPass };
       const savedId = (d.playlist && (d.playlist.playlistId || d.playlist.playlist_id)) || d.playlistId || d.playlist_id || '';
       let started = false;
-      if (toTv.password && (!existing || existing.isEnabled)) { try { started = await sendPlaylistToTv(toTv, oldPlaylists.length > 0); } catch (_) {} }
+      if ((toTv.password || isM3u) && (!existing || existing.isEnabled)) { try { started = await sendPlaylistToTv(toTv, oldPlaylists.length > 0); } catch (_) {} }
       // Only delete old playlists AFTER the new one has been saved
       for (const old of oldPlaylists) {
         if (!savedId || old.playlist_id !== savedId) {

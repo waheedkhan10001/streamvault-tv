@@ -11,7 +11,7 @@ android {
         applicationId = "com.streamvault.tv"
         minSdk = 26
         targetSdk = 34
-        versionCode = 8
+        versionCode = 9
         versionName = "3.0.0"
 
         val cloudBase = (project.findProperty("cloudBase") as? String)?.trim()?.removeSuffix("/")

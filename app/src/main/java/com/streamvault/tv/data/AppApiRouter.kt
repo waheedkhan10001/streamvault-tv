@@ -1056,6 +1056,8 @@ class AppApiRouter(
                 put("categoryName", ch.categoryName)
                 put("isFavorite", ch.isFavorite && group == "normal")
                 put("currentProgram", ch.currentProgramTitle)
+                put("currentProgramTime", ch.currentProgramTime)
+                put("nextProgram", ch.nextProgramTitle)
             })
         }
 

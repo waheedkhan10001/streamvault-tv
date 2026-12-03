@@ -34,7 +34,12 @@ function catalogStripState() {
   const total = Number((appStatus && appStatus.totalCatalogCount) || 0);
   if (sync.isSyncing) {
     const firstLoad = !sync.lastSyncTimestamp || total === 0;
-    if (!firstLoad) return { text: 'Checking for new titles…', quiet: true };
+    if (!firstLoad) {
+      const stage = sync.stage || '';
+      const n = Number(sync.processedItems || 0);
+      const detail = stage && n > 0 ? ` (${stage} ${formatCount(n)})` : (stage ? ` (${stage})` : '');
+      return { text: `Checking for new titles${detail}…`, quiet: true };
+    }
     const stage = sync.stage || '';
     const n = Number(sync.processedItems || 0);
     const est = Number(sync.estimatedTotal || 0);
