@@ -4,3 +4,4 @@
 - DATABASE SAFETY (Cloudflare D1): Never touch the dsa-mock-live or dsa-mock-test databases. No queries, migrations, exports, deletes, or any other command against them.
 - Only work on the streamvault-db database. Do not create, modify, or delete any other D1 database.
 
+- In chat, never paste code or file contents. Reply only in short plain English: what you did and what I need to decide.
