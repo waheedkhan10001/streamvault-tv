@@ -223,7 +223,6 @@ class AppApiRouter(
             put("totalCatalogCount", total)
             put("lastCrash", prefs.lastCrash ?: JSONObject.NULL)
             put("totalLiveCount", db.countLiveChannels())
-            put("localIpUrl", "http://127.0.0.1:8765/phone")
             put("activeProfile", activeProf.toJson())
             put("profiles", profArr)
         }.toString()

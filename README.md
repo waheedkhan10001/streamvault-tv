@@ -81,18 +81,15 @@ streamvault-tv/
 │   │   ├── MainActivity.kt       # ExoPlayer, WebView bridge, remote key handling
 │   │   ├── data/
 │   │   │   ├── AppApiRouter.kt   # In-app local API engine (Room SQLite CRUD)
-│   │   │   ├── AppDatabase.kt    # Room database definition
+│   │   │   ├── StreamVaultDatabase.kt # Room database definition
 │   │   │   ├── CatalogSyncEngine.kt # TMDB enrichment & IPTV download engine
 │   │   │   ├── PreferencesManager.kt # Atomic credentials & preferences storage
 │   │   │   └── TitleParser.kt    # Non-Latin Unicode title normalization & dedup
 │   │   ├── playback/             # Media3 ExoPlayer integration
-│   │   └── service/              # Subtitle downloader & phone pairing companion
 │   └── build.gradle.kts          # Version 2.7.0, R8 minify, release signing config
 ├── cloud-sync/                   # Cloudflare D1 & Worker backend
 │   ├── src/worker.js             # PBKDF2 auth, pairing codes, batched sync, TMDB proxy
 │   ├── schema.sql                # 9 D1 tables (accounts, playlists, catalog, etc.)
 │   └── wrangler.toml             # Cloudflare Worker configuration
-├── pc-runner/                    # PC TV Simulator & development tools
-│   └── server.js                 # Local Node.js development server
 └── Push-To-TCL-TV.bat            # Wireless ADB installer for TCL TV
 ```
