@@ -1,0 +1,6 @@
+- Never push to main. Each task: git checkout main, git pull, create branch feature/<short-name>, commit and push there.
+- Merge to main only when I say "merge".
+
+- DATABASE SAFETY (Cloudflare D1): Never touch the dsa-mock-live or dsa-mock-test databases. No queries, migrations, exports, deletes, or any other command against them.
+- Only work on the streamvault-db database. Do not create, modify, or delete any other D1 database.
+
